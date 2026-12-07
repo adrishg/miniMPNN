@@ -1,5 +1,10 @@
 """Unit tests for MiniMPNN burial layer masking and SFT/DPO loss functions."""
 
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import torch
 
 from minimpnn.burial import classify_burial_layers, compute_cb_coordinates, compute_cb_neighbors
@@ -82,3 +87,11 @@ def test_masked_sft_loss_runs():
     )
     res["loss"].backward()
     assert res["loss"].item() > 0
+
+
+if __name__ == "__main__":
+    test_cb_reconstruction_and_burial_layers()
+    test_masked_dpo_gradients_respect_core_and_surface()
+    test_masked_sft_loss_runs()
+    print("All MiniMPNN burial and SFT/DPO tests passed.")
+
