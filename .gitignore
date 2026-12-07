@@ -1,0 +1,28 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Datasets & model weights (keep large raw data & checkpoints out of git)
+data/raw/
+data/processed/
+data/pdbs/
+weights/*.pt
+checkpoints/
+outputs/
+*.cif
+*.cif.gz
+*.pdb
+
+# Keep small example/test fixtures if explicitly tracked
+!tests/fixtures/*.pdb
+
+# Notebooks & OS
+.ipynb_checkpoints/
+.DS_Store
+.pytest_cache/

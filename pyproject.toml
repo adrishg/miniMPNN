@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minimpnn"
+version = "0.1.0"
+description = "Thermodynamic preference-aligned inverse folding (SFT + DPO) for small de novo proteins and miniproteins"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "biopython>=1.81",
+    "matplotlib>=3.7",
+]
+
+[tool.setuptools.packages.find]
+include = ["minimpnn*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
