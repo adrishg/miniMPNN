@@ -92,7 +92,10 @@ def main() -> None:
 
     with args.out_jsonl.open("w", encoding="utf-8") as out_f:
         for wt_name, group in df.groupby(wt_col):
-            pdb_stem = str(wt_name).replace(".pdb", "")
+            # Exclude Dataset-3 single-mutant backgrounds (e.g. '1A0N.pdb_V55A') as primary WT
+            if ".pdb_" in str(wt_name):
+                continue
+            pdb_stem = str(wt_name).replace("|", ":").replace(".pdb", "")
             pdb_path = args.pdb_dir / f"{pdb_stem}.pdb"
             if not pdb_path.exists():
                 continue
