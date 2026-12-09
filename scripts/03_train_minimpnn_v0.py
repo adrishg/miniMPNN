@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Step 3 (v2): Train MiniMPNN v0 (`Interface-First -> Core-Second` Specialist) via Decoder-Only LoRA
-and Exact Conditional DPO, then export merged drop-in `minimpnn_v0.pt`.
+"""Step 3 (v0.2): Train Self-Calibrated MiniMPNN v0.2 (`lora_scale = 1.0`, Zero Post-Hoc Weight Soup)
+via Unbiased 20-AA Per-Order Conditional DPO + Token-Level Core KL + Balanced 40:40:20 Buckets.
 """
 
 from __future__ import annotations
@@ -27,9 +27,10 @@ if LIGANDMPNN_DIR and Path(LIGANDMPNN_DIR).exists():
 elif (REPO_ROOT / "LigandMPNN").exists():
     sys.path.insert(0, str(REPO_ROOT / "LigandMPNN"))
 
-from data_utils import alphabet, featurize, parse_PDB, restype_str_to_int  # noqa: E402
+from data_utils import alphabet, featurize, parse_PDB, restype_int_to_str, restype_str_to_int  # noqa: E402
 from minimpnn import (  # noqa: E402
     build_interface_first_randn,
+    compute_monomer_rsasa_core,
     count_trainable_parameters,
     decode_with_shared_encoder,
     exact_conditional_core_dpo_loss,
@@ -38,6 +39,12 @@ from minimpnn import (  # noqa: E402
     lora_l2_penalty,
 )
 from scripts.minimpnn_interface_first_design import load_checkpoint_model  # noqa: E402
+
+AA_VOL = {
+    "G": 60.1, "A": 88.6, "S": 89.0, "C": 108.5, "D": 111.1, "P": 112.7, "N": 114.1,
+    "T": 116.1, "E": 138.4, "V": 140.0, "Q": 143.8, "H": 153.2, "M": 162.9, "I": 166.7,
+    "L": 166.7, "K": 168.6, "R": 173.4, "F": 189.9, "Y": 193.6, "W": 227.8,
+}
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -80,20 +87,21 @@ class BackboneFeatureCache:
 
 
 @torch.no_grad()
-def evaluate_pairs(
+def evaluate_val_pairs_and_sterics(
     policy_model: torch.nn.Module,
     ref_model: torch.nn.Module,
     pairs: list[dict],
+    val_scaffs: list[tuple[str, list[int], str]],
     bb_cache: BackboneFeatureCache,
     cys_idx: int,
-    beta: float = 0.25,
+    beta: float = 0.55,
+    core_kl_weight: float = 0.14,
     ref_eval_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
 ) -> dict[str, float]:
     policy_model.eval()
-    gen = torch.Generator(device=torch.device("cpu"))
-    gen.manual_seed(12345)
+    gen = torch.Generator(device=torch.device("cpu")).manual_seed(12345)
 
-    losses, accs_pol, accs_ref, kl_surfs = [], [], [], []
+    losses, accs_pol, accs_ref, kl_cores, b1_accs, b2_accs = [], [], [], [], [], []
     ddgs, pol_diffs, ref_diffs = [], [], []
     enc_cache: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
@@ -124,7 +132,8 @@ def evaluate_pairs(
 
         out = exact_conditional_core_dpo_loss(
             lp_pw, lp_pl, lp_rw, lp_rl, S_w, S_l, c_mask, nc_mask,
-            beta=beta, surface_kl_weight=0.25, cys_token_idx=cys_idx, free_cys_penalty_weight=0.20,
+            beta=beta, hamming_power=0.0, core_kl_weight=core_kl_weight, surface_kl_weight=0.05,
+            cys_token_idx=cys_idx, free_cys_penalty_weight=0.25,
         )
         cm = c_mask.expand(4, -1)
         pw_s = (torch.gather(lp_pw, -1, S_w.expand(4, -1).unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
@@ -132,13 +141,39 @@ def evaluate_pairs(
         rw_s = (torch.gather(lp_rw, -1, S_w.expand(4, -1).unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
         rl_s = (torch.gather(lp_rl, -1, S_l.expand(4, -1).unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
 
+        win_ok = float(pw_s > pl_s)
         losses.append(float(out["dpo_loss"].item()))
-        accs_pol.append(float(pw_s > pl_s))
+        accs_pol.append(win_ok)
         accs_ref.append(float(rw_s > rl_s))
-        kl_surfs.append(float(out["kl_surface"].item()))
+        if rec["bucket"] == "cavity_bulky_over_ala":
+            b1_accs.append(win_ok)
+        elif rec["bucket"] == "groove_ala_over_clash":
+            b2_accs.append(win_ok)
+        kl_cores.append(float(out["kl_core"].item()))
         ddgs.append(float(rec["ddG"]))
         pol_diffs.append(pw_s - pl_s)
         ref_diffs.append(rw_s - rl_s)
+
+    vol_ratios, overstuffed = [], []
+    gen_s = torch.Generator(device=torch.device("cpu")).manual_seed(777)
+    for pdb_f, c_idx, wt_seq in val_scaffs:
+        fdict_base, c_mask, _ = bb_cache.get(pdb_f, c_idx)
+        fd_s = dict(fdict_base)
+        L = fd_s["mask"].shape[1]
+        fd_s["chain_mask"] = c_mask
+        fd_s["batch_size"] = 4
+        fd_s["temperature"] = 0.1
+        fd_s["bias"] = torch.zeros((1, L, 21), dtype=torch.float32)
+        fd_s["symmetry_residues"] = [[]]
+        fd_s["symmetry_weights"] = [[]]
+        fd_s["randn"] = build_interface_first_randn(c_mask, num_orders=4, generator=gen_s)
+        out_s = policy_model.sample(fd_s)
+        seqs = ["".join(restype_int_to_str[int(x)] for x in row) for row in out_s["S"].cpu().numpy()]
+        wt_v = max(sum(AA_VOL[wt_seq[i]] for i in c_idx), 1.0)
+        for s in seqs:
+            vr = sum(AA_VOL[s[i]] for i in c_idx) / wt_v
+            vol_ratios.append(vr)
+            overstuffed.append(float(vr > 1.12))
 
     r_pol = float(stats.spearmanr(pol_diffs, ddgs).statistic) if len(ddgs) > 5 else 0.0
     r_ref = float(stats.spearmanr(ref_diffs, ddgs).statistic) if len(ddgs) > 5 else 0.0
@@ -147,9 +182,13 @@ def evaluate_pairs(
         "dpo_loss": round(float(np.mean(losses)), 4),
         "pair_acc_policy": round(100.0 * float(np.mean(accs_pol)), 2),
         "pair_acc_base_ref": round(100.0 * float(np.mean(accs_ref)), 2),
+        "b1_cavity_acc": round(100.0 * float(np.mean(b1_accs)), 2) if b1_accs else 0.0,
+        "b2_groove_acc": round(100.0 * float(np.mean(b2_accs)), 2) if b2_accs else 0.0,
         "spearman_ddg_policy": round(r_pol, 4),
         "spearman_ddg_base_ref": round(r_ref, 4),
-        "mean_kl_surface": round(float(np.mean(kl_surfs)), 5),
+        "mean_kl_core": round(float(np.mean(kl_cores)), 5),
+        "val_vol_ratio_lam1": round(float(np.mean(vol_ratios)), 4) if vol_ratios else 1.0,
+        "val_overstuffed_pct_lam1": round(100.0 * float(np.mean(overstuffed)), 2) if overstuffed else 0.0,
     }
 
 
@@ -159,23 +198,30 @@ def main() -> None:
     parser.add_argument("--val-jsonl", type=Path, required=True)
     parser.add_argument("--pdb-dir", type=Path, required=True)
     parser.add_argument("--checkpoint-base", type=Path, required=True)
-    parser.add_argument("--out-checkpoint", type=Path, default=REPO_ROOT / "weights" / "minimpnn_v0.pt")
-    parser.add_argument("--steps", type=int, default=320)
+    parser.add_argument("--out-checkpoint", type=Path, default=REPO_ROOT / "weights" / "minimpnn_v0_2.pt")
+    parser.add_argument("--steps", type=int, default=240)
     parser.add_argument("--batch-pairs", type=int, default=16)
-    parser.add_argument("--beta", type=float, default=0.25)
+    parser.add_argument("--beta", type=float, default=0.55)
+    parser.add_argument("--core-kl-weight", type=float, default=0.14)
+    parser.add_argument("--lora-scale", type=float, default=1.0)
     args = parser.parse_args()
 
     t0 = time.time()
     device = torch.device("cpu")
+    torch.set_num_threads(2)
     train_pairs = load_jsonl(args.train_jsonl)
     val_pairs = load_jsonl(args.val_jsonl)
 
-    alpha_by_comp: dict[int, list[dict]] = {}
-    nonalpha_by_comp: dict[int, list[dict]] = {}
+    buckets_alpha: dict[str, list[dict]] = {"cavity_bulky_over_ala": [], "groove_ala_over_clash": [], "dehydration_hydro_over_polar": []}
+    buckets_nonalpha: dict[str, list[dict]] = {"cavity_bulky_over_ala": [], "groove_ala_over_clash": [], "dehydration_hydro_over_polar": []}
     for r in train_pairs:
-        (alpha_by_comp if r["is_all_alpha"] else nonalpha_by_comp).setdefault(int(r["comp_id"]), []).append(r)
-    alpha_comps = sorted(alpha_by_comp.keys())
-    nonalpha_comps = sorted(nonalpha_by_comp.keys())
+        (buckets_alpha if r["is_all_alpha"] else buckets_nonalpha)[r["bucket"]].append(r)
+
+    val_scaffs = []
+    for pf in sorted({r["pdb_file"] for r in val_pairs})[:24]:
+        sinfo = compute_monomer_rsasa_core(args.pdb_dir / pf, core_rsasa_cutoff=0.10, min_plddt=85.0, fallback_cb_on_poly_ala=False)
+        if len(sinfo["core_indices"]) >= 4:
+            val_scaffs.append((pf, sinfo["core_indices"], sinfo["sequence"]))
 
     ref_model, actx = load_checkpoint_model("ligand_mpnn", args.checkpoint_base, device)
     policy_model, _ = load_checkpoint_model("ligand_mpnn", args.checkpoint_base, device)
@@ -186,20 +232,27 @@ def main() -> None:
     bb_cache = BackboneFeatureCache(args.pdb_dir, actx, device)
     cys_idx = alphabet.index("C")
     ref_eval_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-    val_init = evaluate_pairs(policy_model, ref_model, val_pairs, bb_cache, cys_idx, beta=args.beta, ref_eval_cache=ref_eval_cache)
-    print("Initial Val (step 0):", json.dumps(val_init))
+    val_init = evaluate_val_pairs_and_sterics(
+        policy_model, ref_model, val_pairs, val_scaffs, bb_cache, cys_idx, beta=args.beta, core_kl_weight=args.core_kl_weight, ref_eval_cache=ref_eval_cache
+    )
+    print("Initial Unbiased Val (step 0):", json.dumps(val_init))
+
+    def val_selection_score(vm: dict[str, float]) -> float:
+        over_pen = max(0.0, vm["val_overstuffed_pct_lam1"] - 5.0) * 1.5
+        return 0.5 * vm["pair_acc_policy"] + 0.25 * vm["b1_cavity_acc"] + 0.25 * vm["b2_groove_acc"] + 12.0 * vm["spearman_ddg_policy"] - over_pen
 
     trainable_params = [p for p in policy_model.parameters() if p.requires_grad]
-    peak_lr, warmup_steps, augment_eps = 4e-4, 30, 0.15
+    peak_lr, warmup_steps, augment_eps = 3.0e-4, 24, 0.15
     optimizer = torch.optim.AdamW(trainable_params, lr=peak_lr, weight_decay=0.0)
-    rng = np.random.default_rng(20261208)
-    gen = torch.Generator(device=device).manual_seed(20261208)
+    rng = np.random.default_rng(20261209)
+    gen = torch.Generator(device=device).manual_seed(20261209)
 
-    best_score_combined = val_init["pair_acc_policy"] + 10.0 * val_init["spearman_ddg_policy"]
+    best_score = val_selection_score(val_init)
     best_state = copy.deepcopy(policy_model.state_dict())
     best_step = 0
     history = [{"step": 0, "val": val_init}]
-    running_loss, running_acc, running_kl = [], [], []
+    running_loss = []
+    bucket_schedule = ["cavity_bulky_over_ala"] * 7 + ["groove_ala_over_clash"] * 6 + ["dehydration_hydro_over_polar"] * 3
 
     for step in range(1, args.steps + 1):
         lr = peak_lr * (step / float(warmup_steps)) if step <= warmup_steps else peak_lr * 0.5 * (1.0 + math.cos(math.pi * (step - warmup_steps) / float(max(args.steps - warmup_steps, 1))))
@@ -208,11 +261,11 @@ def main() -> None:
 
         policy_model.train()
         optimizer.zero_grad()
-        step_loss_val = step_acc_val = step_kl_val = 0.0
+        step_loss_val = 0.0
 
-        for _ in range(args.batch_pairs):
-            use_alpha = (rng.random() < 0.38 and len(alpha_comps) > 0) or (len(nonalpha_comps) == 0)
-            pool = alpha_by_comp[alpha_comps[int(rng.integers(len(alpha_comps)))]] if use_alpha else nonalpha_by_comp[nonalpha_comps[int(rng.integers(len(nonalpha_comps)))]]
+        for bname in bucket_schedule:
+            use_alpha = rng.random() < 0.45
+            pool = buckets_alpha[bname] if (use_alpha and buckets_alpha[bname]) else (buckets_nonalpha[bname] or buckets_alpha[bname])
             rec = pool[int(rng.integers(len(pool)))]
 
             fdict_clean, c_mask, nc_mask = bb_cache.get(rec["pdb_file"], rec["core_indices"])
@@ -221,49 +274,45 @@ def main() -> None:
 
             with torch.no_grad():
                 hV, hE, Eidx = ref_model.encode(fdict_noisy)
-            randn = build_interface_first_randn(c_mask, num_orders=4, generator=gen)
+            randn = build_interface_first_randn(c_mask, num_orders=2, generator=gen)
             randn_both = torch.cat([randn, randn], dim=0)
             S_w = seq_to_tensor(rec["win_seq"], device)
             S_l = seq_to_tensor(rec["lose_seq"], device)
-            S_both = torch.cat([S_w, S_l], dim=0).repeat_interleave(4, dim=0)
+            S_both = torch.cat([S_w, S_l], dim=0).repeat_interleave(2, dim=0)
 
             with torch.no_grad():
                 lp_r_both = decode_with_shared_encoder(ref_model, hV, hE, Eidx, S_both, fdict_noisy["mask"], c_mask, randn_both)
-                lp_rw, lp_rl = lp_r_both[:4], lp_r_both[4:]
+                lp_rw, lp_rl = lp_r_both[:2], lp_r_both[2:]
 
             lp_p_both = decode_with_shared_encoder(policy_model, hV, hE, Eidx, S_both, fdict_noisy["mask"], c_mask, randn_both)
-            lp_pw, lp_pl = lp_p_both[:4], lp_p_both[4:]
+            lp_pw, lp_pl = lp_p_both[:2], lp_p_both[2:]
 
             out = exact_conditional_core_dpo_loss(
                 lp_pw, lp_pl, lp_rw, lp_rl, S_w, S_l, c_mask, nc_mask,
-                beta=args.beta, surface_kl_weight=0.25, cys_token_idx=cys_idx, free_cys_penalty_weight=0.20,
+                beta=args.beta, hamming_power=0.0, core_kl_weight=args.core_kl_weight, surface_kl_weight=0.05,
+                cys_token_idx=cys_idx, free_cys_penalty_weight=0.25,
             )
-            pair_loss = (out["loss"] + 1e-4 * lora_l2_penalty(policy_model)) / float(args.batch_pairs)
+            pair_loss = (out["loss"] + 2e-4 * lora_l2_penalty(policy_model)) / float(len(bucket_schedule))
             pair_loss.backward()
-
-            step_loss_val += float(out["dpo_loss"].item()) / args.batch_pairs
-            step_acc_val += float(out["accuracy"].item()) / args.batch_pairs
-            step_kl_val += float(out["kl_surface"].item()) / args.batch_pairs
+            step_loss_val += float(out["dpo_loss"].item()) / len(bucket_schedule)
 
         torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
         optimizer.step()
         running_loss.append(step_loss_val)
-        running_acc.append(100.0 * step_acc_val)
-        running_kl.append(step_kl_val)
 
         if step % 40 == 0 or step == args.steps:
-            val_metrics = evaluate_pairs(policy_model, ref_model, val_pairs, bb_cache, cys_idx, beta=args.beta, ref_eval_cache=ref_eval_cache)
+            vm = evaluate_val_pairs_and_sterics(
+                policy_model, ref_model, val_pairs, val_scaffs, bb_cache, cys_idx, beta=args.beta, core_kl_weight=args.core_kl_weight, ref_eval_cache=ref_eval_cache
+            )
             print(
-                f"Step {step:3d}/{args.steps} ({time.time() - t0:5.1f}s) | lr={lr:.1e} | "
-                f"train_dpo={np.mean(running_loss[-40:]):.4f} kl={np.mean(running_kl[-40:]):.4f} | "
-                f"VAL pair_acc: {val_metrics['pair_acc_base_ref']:.1f}% -> {val_metrics['pair_acc_policy']:.1f}% "
-                f"(r={val_metrics['spearman_ddg_base_ref']:.3f} -> {val_metrics['spearman_ddg_policy']:.3f})",
+                f"Step {step:3d}/{args.steps} ({time.time()-t0:5.1f}s) | VAL acc: {vm['pair_acc_base_ref']:.1f}%->{vm['pair_acc_policy']:.1f}% "
+                f"(B1={vm['b1_cavity_acc']:.1f}%, B2={vm['b2_groove_acc']:.1f}%) | lam1_overstuff={vm['val_overstuffed_pct_lam1']:.1f}%",
                 flush=True,
             )
-            history.append({"step": step, "train_dpo": round(float(np.mean(running_loss[-40:])), 4), "val": val_metrics})
-            score_cur = val_metrics["pair_acc_policy"] + 10.0 * val_metrics["spearman_ddg_policy"]
-            if score_cur > best_score_combined:
-                best_score_combined = score_cur
+            history.append({"step": step, "train_dpo": round(float(np.mean(running_loss[-40:])), 4), "val": vm})
+            sc_cur = val_selection_score(vm)
+            if sc_cur > best_score:
+                best_score = sc_cur
                 best_state = copy.deepcopy(policy_model.state_dict())
                 best_step = step
 
@@ -272,9 +321,10 @@ def main() -> None:
         policy_model,
         args.checkpoint_base,
         args.out_checkpoint,
-        metadata={"version": "minimpnn_v0_interface_first_core_lora", "best_step": best_step, "lora_rank": 8, "lora_alpha": 16.0, "beta": args.beta, "training_history": history},
+        lora_scale=args.lora_scale,
+        metadata={"version": "minimpnn_v0_2_self_calibrated", "best_step": best_step, "lora_scale": args.lora_scale, "beta": args.beta, "core_kl_weight": args.core_kl_weight, "training_history": history},
     )
-    print(f"Exported merged drop-in LigandMPNN checkpoint (best Val at step {best_step}) -> {args.out_checkpoint}")
+    print(f"Exported checkpoint (best step {best_step}, lora_scale={args.lora_scale}) -> {args.out_checkpoint}")
 
 
 if __name__ == "__main__":

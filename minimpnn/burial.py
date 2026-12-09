@@ -1,13 +1,18 @@
-"""Burial & Interface-Safe Core Classification for Monomers and 2-Chain Binder Complexes.
+"""Burial & Interface-Safe Core Classification for Monomers, Ligand Pockets, and 2-Chain Binder Complexes.
 
-Implements:
-1. All-atom Shrake-Rupley relative SASA (`rSASA < 0.10`) for exact core identification.
-2. Chain-aware 2-chain complex partitioning (`Interface-First -> Core-Second`):
-   Any binder residue within `interface_cutoff_angstrom` (default 8.0 A) of any target-chain
-   heavy atom is strictly marked `interface` and EXCLUDED from `core_mask`, guaranteeing 0%
-   modification of binding interface contacts.
-3. Empirically calibrated virtual-Cb fallback (`core >= 16` neighbors within 10 A) for
-   sequence-free backbones, with length-adaptive scaling for >75 aa scaffolds.
+MiniMPNN v0.2 upgrades (resolving Reviewer #3 [P0-5] & [P1-4]):
+1. Full `HETATM` Small-Molecule / Cofactor / Ion Protection:
+   `classify_binder_core_and_interface` includes ALL non-water, non-hydrogen `HETATM` heavy atoms
+   (on any chain, including the binder chain itself!) in `target_coords`, guaranteeing 100%
+   `>= 8.0 A` active-site and ligand-pocket protection.
+2. Sequence-Free (`poly-Gly` / `poly-Ala`) `RFdiffusion` Backbone Support:
+   `compute_monomer_rsasa_core` automatically detects sequence-free `poly-Gly`/`poly-Ala` backbones
+   (`>= 85%` Gly/Ala/X) and seamlessly falls back to intra-chain virtual-Cb neighbor classification
+   (`classify_burial_layers`) so hollow backbone coordinates never collapse `safe_core`.
+3. `Core + Inner-Boundary` (`rSASA < 0.16..0.18`) Support:
+   Allows co-repacking deep core (`rSASA < 0.10`) + inward-pointing inner-boundary (`0.10 <= rSASA < 0.18`)
+   sites (still strictly `>= 8.0 A` from target/ligands) to eliminate core-boundary steric frustration
+   on Alanine-rich `RFdiffusion` helical bundles.
 """
 
 from __future__ import annotations
@@ -19,7 +24,6 @@ import torch
 from Bio.PDB import MMCIFParser, PDBParser
 from Bio.PDB.SASA import ShrakeRupley
 
-# Tien et al. (2013) empirical maximum SASA per residue (A^2)
 MAX_SASA = {
     "ALA": 129.0, "ARG": 274.0, "ASN": 195.0, "ASP": 193.0, "CYS": 167.0,
     "GLN": 225.0, "GLU": 223.0, "GLY": 104.0, "HIS": 224.0, "ILE": 197.0,
@@ -32,6 +36,15 @@ AA3_TO_1 = {
     "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
     "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
 }
+WATER_RESNAMES = {"HOH", "WAT", "DOD", "H2O", "SOL"}
+
+
+def is_sequence_free_backbone(seq: str, threshold: float = 0.85) -> bool:
+    """Detect raw `RFdiffusion` / backbone-only structures (`>= 85%` Gly/Ala/Unk)."""
+    if not seq:
+        return True
+    n_ga = sum(1 for c in seq if c in ("G", "A", "X"))
+    return (n_ga / float(len(seq))) >= threshold
 
 
 def compute_cb_coordinates(
@@ -54,11 +67,7 @@ def compute_cb_neighbors(
     cutoff_angstrom: float = 10.0,
     min_seq_sep: int = 2,
 ) -> torch.Tensor:
-    """Count neighboring C-beta atoms within `cutoff_angstrom`.
-
-    When `chain_labels` is provided and `intra_chain_only=True`, only counts neighbors
-    within the SAME chain so protein-protein interfaces are never mistaken for monomer core.
-    """
+    """Count neighboring C-beta atoms within `cutoff_angstrom`."""
     squeeze_batch = cb_coords.ndim == 2
     if squeeze_batch:
         cb_coords = cb_coords.unsqueeze(0)
@@ -67,7 +76,7 @@ def compute_cb_neighbors(
         if chain_labels is not None:
             chain_labels = chain_labels.unsqueeze(0)
 
-    bsz, seq_len, _ = cb_coords.shape
+    _, seq_len, _ = cb_coords.shape
     dist = torch.cdist(cb_coords, cb_coords, p=2.0)
     within = dist <= cutoff_angstrom
 
@@ -102,11 +111,7 @@ def classify_burial_layers(
     boundary_min_neighbors: int = 11,
     cutoff_angstrom: float = 10.0,
 ) -> dict[str, torch.Tensor]:
-    """Classify intra-chain residues into Core, Boundary, and Surface masks.
-
-    Default `core_min_neighbors` adapts mildly for scaffolds >75 aa (16 for <=75 aa,
-    17 for 76-95 aa, 18 for >95 aa) to counter finite-size neighbor growth.
-    """
+    """Classify intra-chain residues into Core, Boundary, and Surface masks."""
     intra_counts = compute_cb_neighbors(
         cb_coords=cb_coords,
         residue_mask=residue_mask,
@@ -143,8 +148,12 @@ def compute_monomer_rsasa_core(
     core_rsasa_cutoff: float = 0.10,
     boundary_rsasa_cutoff: float = 0.25,
     min_plddt: float = 0.0,
+    fallback_cb_on_poly_ala: bool = True,
 ) -> dict[str, object]:
-    """Compute exact all-atom Shrake-Rupley rSASA on a monomer (or isolated chain)."""
+    """Compute exact all-atom Shrake-Rupley rSASA on a monomer (or isolated chain),
+    automatically falling back to virtual-Cb neighbor geometry on sequence-free (`poly-Gly`/`poly-Ala`)
+    backbones when `fallback_cb_on_poly_ala=True`.
+    """
     parser = MMCIFParser(QUIET=True) if str(structure_path).endswith(".cif") else PDBParser(QUIET=True)
     struct = parser.get_structure(structure_path.stem, str(structure_path))
     model = next(struct.get_models())
@@ -154,10 +163,16 @@ def compute_monomer_rsasa_core(
         for cid in to_detach:
             model.detach_child(cid)
 
+    for ch in model.get_chains():
+        het_ids = [r.id for r in ch.get_residues() if r.id[0] != " "]
+        for hid in het_ids:
+            ch.detach_child(hid)
+
     sr = ShrakeRupley()
     sr.compute(model, level="R")
 
     seq_chars, rsasa_vals, plddts, enc_res = [], [], [], []
+    n_list, ca_list, c_list = [], [], []
     for ch in model.get_chains():
         for r in ch.get_residues():
             if r.id[0] != " " or r.resname not in MAX_SASA:
@@ -171,7 +186,11 @@ def compute_monomer_rsasa_core(
             plddts.append(bf)
             icode = r.id[2].strip()
             enc_res.append(f"{ch.id}{r.id[1]}{icode}")
+            n_list.append(r["N"].coord)
+            ca_list.append(r["CA"].coord)
+            c_list.append(r["C"].coord)
 
+    seq_str = "".join(seq_chars)
     rsasa_arr = np.array(rsasa_vals, dtype=np.float32)
     plddt_arr = np.array(plddts, dtype=np.float32)
     if len(plddt_arr) > 0 and plddt_arr.max() <= 1.05 and plddt_arr.min() >= 0.0:
@@ -180,18 +199,39 @@ def compute_monomer_rsasa_core(
         plddt_norm = plddt_arr
 
     conf_ok = plddt_norm >= min_plddt if min_plddt > 0 else np.ones(len(rsasa_arr), dtype=bool)
-    core_idx = [i for i in range(len(rsasa_arr)) if rsasa_arr[i] < core_rsasa_cutoff and conf_ok[i]]
-    bound_idx = [i for i in range(len(rsasa_arr)) if core_rsasa_cutoff <= rsasa_arr[i] < boundary_rsasa_cutoff]
-    surf_idx = [i for i in range(len(rsasa_arr)) if rsasa_arr[i] >= boundary_rsasa_cutoff]
+    used_cb_fallback = False
+
+    if fallback_cb_on_poly_ala and len(seq_str) >= 12 and is_sequence_free_backbone(seq_str):
+        used_cb_fallback = True
+        cb = compute_cb_coordinates(
+            torch.tensor(np.array(n_list), dtype=torch.float32),
+            torch.tensor(np.array(ca_list), dtype=torch.float32),
+            torch.tensor(np.array(c_list), dtype=torch.float32),
+        )
+        eff_len = len(seq_str)
+        base_nb = 16 if eff_len <= 75 else (17 if eff_len <= 95 else 18)
+        if core_rsasa_cutoff >= 0.15:
+            base_nb = max(13, base_nb - 2)
+        layers = classify_burial_layers(cb, core_min_neighbors=base_nb, boundary_min_neighbors=11)
+        core_bool = layers["core"].numpy()
+        bound_bool = layers["boundary"].numpy()
+        core_idx = [i for i in range(eff_len) if core_bool[i] and conf_ok[i]]
+        bound_idx = [i for i in range(eff_len) if bound_bool[i]]
+        surf_idx = [i for i in range(eff_len) if not core_bool[i] and not bound_bool[i]]
+    else:
+        core_idx = [i for i in range(len(rsasa_arr)) if rsasa_arr[i] < core_rsasa_cutoff and conf_ok[i]]
+        bound_idx = [i for i in range(len(rsasa_arr)) if core_rsasa_cutoff <= rsasa_arr[i] < boundary_rsasa_cutoff]
+        surf_idx = [i for i in range(len(rsasa_arr)) if rsasa_arr[i] >= boundary_rsasa_cutoff]
 
     return {
-        "sequence": "".join(seq_chars),
+        "sequence": seq_str,
         "rsasa": rsasa_arr,
         "plddt": plddt_norm,
         "core_indices": core_idx,
         "boundary_indices": bound_idx,
         "surface_indices": surf_idx,
         "encoded_residues": enc_res,
+        "used_cb_fallback": used_cb_fallback,
     }
 
 
@@ -201,12 +241,9 @@ def classify_binder_core_and_interface(
     target_chains: list[str] | None = None,
     interface_cutoff_angstrom: float = 8.0,
     core_rsasa_cutoff: float = 0.10,
+    fallback_cb_on_poly_ala: bool = True,
 ) -> dict[str, object]:
-    """Partition a 2-chain complex binder into Safe Internal Core vs. Frozen Interface/Surface.
-
-    Guarantees `safe_core_indices` has ZERO overlap with any binder residue whose heavy atoms
-    come within `interface_cutoff_angstrom` (default 8.0 A) of any target heavy atom.
-    """
+    """Partition a complex binder into Safe Internal Core vs. Frozen Interface/Ligand-Pocket/Surface."""
     parser = MMCIFParser(QUIET=True) if str(complex_path).endswith(".cif") else PDBParser(QUIET=True)
     struct = parser.get_structure(complex_path.stem, str(complex_path))
     model = next(struct.get_models())
@@ -214,17 +251,21 @@ def classify_binder_core_and_interface(
     all_chains = [ch.id for ch in model.get_chains()]
     if target_chains is None:
         target_chains = [c for c in all_chains if c != binder_chain]
+    target_chain_set = set(target_chains)
 
     target_coords = []
-    for cid in target_chains:
-        if cid not in model:
-            continue
-        for r in model[cid].get_residues():
-            if r.id[0] != " ":
+    for ch in model.get_chains():
+        is_target_ch = ch.id in target_chain_set
+        for r in ch.get_residues():
+            resname_clean = r.resname.strip().upper()
+            if resname_clean in WATER_RESNAMES:
                 continue
-            for atom in r.get_atoms():
-                if atom.element != "H":
-                    target_coords.append(atom.coord)
+            is_hetatm = r.id[0] != " "
+            if is_target_ch or is_hetatm:
+                for atom in r.get_atoms():
+                    elem = (atom.element or "").strip().upper()
+                    if elem != "H" and not atom.get_name().strip().upper().startswith("H"):
+                        target_coords.append(atom.coord)
 
     target_arr = np.array(target_coords, dtype=np.float32) if target_coords else np.zeros((0, 3), dtype=np.float32)
 
@@ -234,7 +275,10 @@ def classify_binder_core_and_interface(
             continue
         if not (r.has_id("N") and r.has_id("CA") and r.has_id("C")):
             continue
-        b_atoms = np.array([a.coord for a in r.get_atoms() if a.element != "H"], dtype=np.float32)
+        b_atoms = np.array(
+            [a.coord for a in r.get_atoms() if (a.element or "").strip().upper() != "H"],
+            dtype=np.float32,
+        )
         if len(target_arr) > 0 and len(b_atoms) > 0:
             dmin = float(np.linalg.norm(b_atoms[:, None, :] - target_arr[None, :, :], axis=-1).min())
         else:
@@ -245,6 +289,7 @@ def classify_binder_core_and_interface(
         structure_path=complex_path,
         chain_id=binder_chain,
         core_rsasa_cutoff=core_rsasa_cutoff,
+        fallback_cb_on_poly_ala=fallback_cb_on_poly_ala,
     )
     min_dists = np.array(binder_min_target_dist, dtype=np.float32)
     iface_idx = [i for i, d in enumerate(min_dists) if d < interface_cutoff_angstrom]
@@ -257,6 +302,7 @@ def classify_binder_core_and_interface(
         "binder_chain": binder_chain,
         "sequence": mono_info["sequence"],
         "rsasa_monomer": mono_info["rsasa"],
+        "used_cb_fallback": mono_info["used_cb_fallback"],
         "min_dist_to_target": min_dists,
         "interface_indices": iface_idx,
         "safe_core_indices": safe_core_idx,

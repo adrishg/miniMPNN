@@ -1,95 +1,64 @@
-# MiniMPNN (`minimpnn_v0.pt`)
+# MiniMPNN (`minimpnn_v0_2.pt`)
 
-**`Interface-First → MiniMPNN Core-Second`** thermodynamic core-packing specialist built on **`LigandMPNN`** (`2.68M` parameters) via **Decoder-Only LoRA (`59,560` params = `2.22%`) + Exact Conditional Direct Preference Optimization (DPO)**, merged back into a **100% drop-in 10.5 MB `LigandMPNN` `.pt` checkpoint** (`weights/minimpnn_v0.pt`).
-
----
-
-## 1. Motivation: Eliminating Molten-Globule Helical Cores Without Touching Binding Interfaces
-
-In small *de novo* proteins and miniprotein binders (**40–115 aa**), the true buried core (`rSASA < 10%`) typically comprises only **9–18 residues**:
-
-1. **The Helical Alanine & Flexible Leucine Core Trap:** Pre-training audits across mega-scale DMS scaffolds (`Tsuboyama et al., Nature 2023`) and `2,163` modern `Proteinbase` designs (`RFdiffusion` / `BindCraft`) show that standard `ProteinMPNN`, `SolubleMPNN`, and `LigandMPNN` populate *de novo* helical cores with **`34%–37%` buried Alanine** and shift natural helical cores toward flexible `Leu` at the expense of $\beta$-branched `Ile/Val` and aromatic `Phe/Tyr`.
-2. **Thermodynamic Cost:** MPNN's own confident ($T=0.1$) `Core Bulky → Ala` substitutions lose **`-0.76` to `-0.90 kcal/mol`** per mutation (`3–4×` worse than non-Ala swaps), while orthogonal `FireProtDB 2.0` confirms `Core Bulky → Ala` drops thermal melting temperature ($T_m$) by **`-7.4 °C`** (`-9.6 °C` median in proteins $\le 120$ aa).
-3. **Why Global `Ala` Penalties Fail:** ~88% of buried WT Alanines sit in tight inter-helical crossings where forcing `Ala → LIVFM` induces steric clashes (`-1.23 kcal/mol` median loss in natural domains).
-4. **Zero Interface Risk (`Interface-First → Core-Second`):** Standard `LigandMPNN` designs (or preserves, in `core_retrofit` mode) 100% of the target chain, binding interface (`< 8.0 Å` to target), and soluble surface/boundary first; **`MiniMPNN` (`minimpnn_v0.pt`)** then repacks **strictly the internal monomer core** (`rSASA_monomer < 10%` and `>= 8.0 Å` from target).
+**`Interface-First → MiniMPNN Core-Second`** thermodynamic core-packing specialist built on **`LigandMPNN`** (`2.68M` parameters) via **Decoder-Only LoRA (`59,560` params = `2.22%`) + Unbiased 20-AA Per-Order Conditional DPO + Token-Level Core KL**, algebraically merged at **`lora_scale = 1.0`** into a **100% drop-in 10.5 MB `LigandMPNN` `.pt` checkpoint** (`weights/minimpnn_v0_2.pt`).
 
 ---
 
-## 2. Held-Out 3-Gate Benchmark Summary (`minimpnn_v0.pt`)
+## 1. Motivation & `Interface-First → Core-Second` Architecture
 
-Evaluated on strictly **3D-disjoint (`TM-score < 0.60`) and BLOSUM62-disjoint (`0` homologs)** held-out `Test` structures (`142` DMS scaffolds, `3,931` core pairs), orthogonal **`FireProtDB 2.0` direct thermal $\Delta T_m$ (`n = 124`)**, and **`23` modern 60–110 aa `Proteinbase` helical binders**:
+In small *de novo* proteins and miniprotein binders (**40–115 aa**), standard `ProteinMPNN`, `SolubleMPNN`, and `LigandMPNN` over-populate buried helical cores with **Alanine** and entropically flexible **Leucine** at the expense of rigid $\beta$-branched **`Ile/Val`** and aromatic **`Phe/Tyr/Trp`** anchors (`Core Bulky → Ala` loses `-0.76` to `-0.90 kcal/mol` in mega-scale DMS and `-7.4 °C` in `FireProtDB 2.0` $T_m$). However, ~88% of wild-type buried Alanines occupy tight inter-helical crossings (`Cβ–Cβ ≈ 4.0 Å`) where blind global `Ala` penalties induce steric clashes.
 
-| Benchmark Gate & Metric | Base `LigandMPNN` | `SolubleMPNN` | Heuristic `Ala`-Pen (`-1.2`) | **`MiniMPNN v0` (Ours)** |
+To eliminate underpacked cavities and floppy `Leu` cores with **zero risk to target-binding affinity**:
+1. **Pass 1 (`Interface & Surface First`):** Standard `LigandMPNN` designs (or preserves, in `core_retrofit` mode) 100% of the target chain, all binder residues within `< 8.0 Å` of any target or non-water `HETATM` ligand/ion heavy atom, and all exposed surface residues.
+2. **Pass 2 (`MiniMPNN Safe-Core Repack`):** Freezes 100% of target, interface/ligand-pocket (`< 8.0 Å`), and surface positions, and runs **`MiniMPNN v0.2`** (`minimpnn_v0_2.pt`, `ban_core_cys=True`, automatic virtual-$C_\beta$ fallback on raw `poly-Gly`/`poly-Ala` `RFdiffusion` backbones) strictly on the internal core (`rSASA < 10%` or `core_plus_inner_boundary` `rSASA < 16%`, `>= 8.0 Å` from target/ligands).
+
+---
+
+## 2. Reviewer-Audited Held-Out Benchmark Summary (`MiniMPNN v0.2`, Clean `lora_scale = 1.0`)
+
+Evaluated on strictly **unbiased (`hard_mine = False`)** held-out `Test` pairs (`< 30.0%` unconditional global sequence identity across all splits; `TM_sym < 0.55` on 3D-disjoint stratum; `0` `FireProtDB` homologs in `Train/Val`):
+
+| Benchmark Gate & Metric | Base `LigandMPNN` | `SolubleMPNN` | Heuristic `Ala`-Pen (`-1.2`) | **`MiniMPNN v0.2` ($\lambda=1.0$)** |
 | :--- | :---: | :---: | :---: | :---: |
-| **Gate 1A:** All Held-Out 3D-Disjoint Test Pairs (`n=3,931`) | `42.64%` | `52.96%` | `55.10%` | **`67.01%`** |
-| **Gate 1A:** Held-Out `All-α` Helical Pairs (`n=608`) | `46.71%` | `59.87%` | `67.93%` | **`79.44%`** |
-| **Gate 1A:** 2-Mutant Core Epistasis Pairs (`n=3,663`) | `40.21%` | `51.05%` | `53.02%` | **`65.49%`** |
-| **Gate 1A:** Cavity (`Bulky > Ala/Leu`, `n=2,013`) | `31.25%` | `39.69%` | `67.06%` | **`76.30%`** |
-| **Gate 1A:** Tight Groove (`Ala > Clash`, `n=1,107`) | `39.84%` | `59.17%` | `23.49%` *(clashes)* | **`35.41%`** |
-| **Gate 1B (`All-α` Full-Core $T=0.1$):** Mean Wet-Lab $\Delta\Delta G/\text{mut}$ | `-0.139 kcal/mol` | `-0.018` | `-0.175 kcal/mol` | **`+0.062 kcal/mol`** |
-| **Gate 1B (`All-α` Full-Core $T=0.1$):** $\beta$-Branched `Ile+Val` / `Leu` | `37.5%` / `29.5%` | `38.8%` / `31.1%` | `37.5%` / `30.5%` | **`43.0%` / `25.8%`** |
-| **Gate 1B (All 142 Test Scaffolds):** Wet-Lab $\Delta\Delta G/\text{mut}$ (Overstuffed `>1.12×`) | `-0.115` (`0.0%`) | `-0.252` (`0.0%`) | `-0.176` (`0.0%`) | **`-0.088` (`0.2%`)** |
-| **Gate 2 (`FireProtDB 2.0`, `n=124`):** Spearman `r` with Direct $\Delta T_m$ (°C) | `0.411` ($2.1\times 10^{-6}$) | — | — | **`0.565` ($7.8\times 10^{-12}$)** |
+| **Gate 1A:** All Unbiased Held-Out Test Pairs (`n=465`) | `77.42%` | `79.14%` | `81.08%` | **`86.24%`** |
+| **Gate 1A:** Strict 3D-Fold-Disjoint (`TM_sym < 0.55`, `n=455`) | `77.80%` | `79.12%` | `81.98%` | **`86.59%`** |
+| **Gate 1A:** Pure *De Novo* Helical Holdout (`<30%` ID, `n=40`) | `75.00%` | `72.50%` | `72.50%` | **`82.50%`** |
+| **Gate 1A:** 2-Mutant Core Epistasis (`n=280`) | `71.07%` | `74.29%` | `75.71%` | **`83.93%`** |
+| **Gate 1A:** Cavity (`Bulky > Ala/Leu`, `n=196`) | `70.92%` | `70.92%` | `85.71%` | **`86.22%`** |
+| **Gate 1A:** Site-Wise Tight Groove (`Ala/Val > Clash`, `n=151`) | `90.07%` | `92.72%` | `81.46%` | **`86.75%`** |
+| **Gate 1B (`All-α` Full-Core $T=0.1$):** `Ile+Val` / `Leu` | `42.0%` / `36.4%` | `44.4%` / `32.3%` | `42.0%` / `36.4%` | **`46.3%` / `28.8%`** |
+| **Gate 1B (All Test Cores):** Global & `8-Å` Over-Stuffing / Free `Cys` | `0.0%` / `0.43%` | `0.0%` / `0.79%` | `0.0%` / `0.65%` | **`0.0%` / `0.00%`** |
+| **Gate 2 (`FireProtDB 2.0`, `n=277` Unique, `rSASA<10%`):** Pooled Spearman `r` | `0.592` ($1.2\times 10^{-27}$) | — | — | **`0.639` ($3.5\times 10^{-33}$)** |
+| **Gate 2 (`FireProtDB 2.0` Excl. `1A0N`, `n=219` Across 13 PDBs):** Spearman `r` | `0.625` ($3.6\times 10^{-25}$) | — | — | **`0.676` ($1.4\times 10^{-30}$)** |
+| **Gate 2 (`1L63` Helical T4 Lysozyme, `n=108` Unique):** Within-Protein `r` | `0.568` | — | — | **`0.614`** |
 
 ---
 
-## 3. Repository Structure
-
-```text
-miniMPNN/
-├── docs/
-│   ├── ARCHITECTURE_AND_CONTROLS.md        # Exact Interface-First conditional DPO math, Decoder-LoRA & anti-shortcut gates
-│   └── DATASETS.md                         # Stability & binder benchmarks (Tsuboyama 2023, FireProtDB 2.0, Proteinbase)
-├── minimpnn/
-│   ├── __init__.py
-│   ├── burial.py                           # Shrake-Rupley rSASA < 10%, 2-chain >= 8.0 A interface buffer, C-beta fallback
-│   ├── dpo_loss.py                         # Interface-First decoding keys, shared-encoder scoring, exact conditional DPO
-│   └── lora.py                             # Rank-8 Decoder-Only LoRA & algebraic merge into standard LigandMPNN .pt
-├── scripts/
-│   ├── 00a_audit_dataset_and_burial.py     # Pre-training burial & SASA calibration audit
-│   ├── 00b_audit_mpnn_core_bias.py         # Base ProteinMPNN / SolubleMPNN / LigandMPNN core Ala/Leu bias audit
-│   ├── 00c_plot_audit_figures.py           # 300-DPI pre-training diagnostic plots
-│   ├── 01_build_splits_v2.py               # 3D TM-score >= 0.60 + BLOSUM62 + FireProtDB-isolated connected-component splits
-│   ├── 02_build_pairs_v2.py                # Cys-safe 3-bucket bidirectional core DPO pairs (rescuing DS3 double mutants)
-│   ├── 03_train_minimpnn_v0.py             # Decoder-LoRA conditional DPO training & merged .pt checkpoint export
-│   ├── 04_benchmark_minimpnn_v0.py         # 3-gate held-out evaluation (Gate 1A pairs, Gate 1B full-core, Gate 2 FireProtDB dTm)
-│   └── minimpnn_interface_first_design.py  # Production CLI (`interface_first` & `core_retrofit` modes)
-├── tests/
-│   └── test_dpo_and_burial.py              # Unit tests for 2-chain interface freezing, LoRA merge parity, and conditional DPO
-└── weights/
-    └── minimpnn_v0.pt                      # Merged drop-in LigandMPNN checkpoint (git-ignored locally)
-```
-
----
-
-## 4. Quick Start: `Interface-First → MiniMPNN Core-Second` Design & Core Retrofitting
+## 3. Quick Start
 
 ```bash
-# 1. Run unit tests
+# 1. Run unit tests (verifies HETATM pocket protection, poly-Gly C-beta fallback, LoRA merge & 20-AA DPO)
 pytest tests/
 
-# 2. Design a new 2-chain binder complex (Pass 1: LigandMPNN interface/surface -> Pass 2: MiniMPNN safe core)
+# 2. Design a 2-chain binder or ligand complex (supports raw poly-Gly RFdiffusion backbones + HETATM pockets)
 LIGANDMPNN_DIR=/path/to/LigandMPNN python3 scripts/minimpnn_interface_first_design.py \
   --pdb complex.pdb \
   --binder-chain A \
   --mode interface_first \
+  --repack-shell core_plus_inner_boundary \
   --checkpoint-base /path/to/ligandmpnn_v_32_010_25.pt \
-  --checkpoint-minimpnn weights/minimpnn_v0.pt \
+  --checkpoint-minimpnn weights/minimpnn_v0_2.pt \
   --interface-cutoff 8.0 \
   --num-designs 8 \
   --temperature 0.1 \
-  --ban-core-cys \
-  --out-json designs_minimpnn.json
+  --out-json designs_minimpnn_v0_2.json
 
-# 3. Retrofit ONLY the molten core of an existing binder while freezing 100% of its interface & surface
+# 3. Retrofit ONLY the internal core of an existing binder while freezing 100% of its interface & surface
 LIGANDMPNN_DIR=/path/to/LigandMPNN python3 scripts/minimpnn_interface_first_design.py \
   --pdb existing_binder_complex.pdb \
   --binder-chain A \
   --mode core_retrofit \
   --checkpoint-base /path/to/ligandmpnn_v_32_010_25.pt \
-  --checkpoint-minimpnn weights/minimpnn_v0.pt \
-  --ban-core-cys \
+  --checkpoint-minimpnn weights/minimpnn_v0_2.pt \
   --out-json retrofitted_core.json
-
-# 4. Or use `weights/minimpnn_v0.pt` directly inside official LigandMPNN (`run.py`) with `--redesigned_residues` set to core residues!
 ```

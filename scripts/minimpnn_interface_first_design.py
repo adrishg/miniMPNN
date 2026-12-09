@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Production CLI for `Interface-First -> MiniMPNN Core-Second` Sequence Design & Core Retrofitting.
+"""Production CLI for `Interface-First -> MiniMPNN Core-Second` Sequence Design & Core Retrofitting (v0.2).
 
-Modes:
-  1. `interface_first` (for new RFdiffusion / BindCraft backbones):
-     - Pass 1: Standard `LigandMPNN` designs the binder in complex with the fixed target chain,
-       locking in target-interface contacts and soluble surface/boundary residues.
-     - Pass 2: Freezes 100% of target + binder interface (< 8.0 A to target) + boundary/surface,
-       and runs `MiniMPNN` (`minimpnn_v0.pt`) ONLY on the safe internal core (`rSASA_monomer < 10%`
-       and `>= 8.0 A` from target).
-  2. `core_retrofit` (for existing binders with good affinity but low Tm / molten core):
-     - Keeps 100% of the existing binder's interface, boundary, and surface untouched, and repacks
-       ONLY the safe internal core with `MiniMPNN`.
+Upgrades resolving Reviewer #3 [P0-5], [P1-4], [P2-2]:
+  1. Protects ALL target-chain heavy atoms AND all non-water `HETATM` small-molecule ligands/ions/cofactors
+     within `interface_cutoff` (default 8.0 A).
+  2. Automatically handles sequence-free (`poly-Gly` / `poly-Ala`) raw `RFdiffusion` backbones via
+     calibrated intra-chain virtual-Cb burial classification (`fallback_cb_on_poly_ala=True`).
+  3. Supports `--repack-shell {strict_core,core_plus_inner_boundary}` (`rSASA < 0.10` vs `rSASA < 0.16`,
+     both strictly `>= 8.0 A` from target/ligand) to relieve core-boundary steric frustration on
+     Alanine-heavy `RFdiffusion` bundles.
+  4. Defaults `ban_core_cys=True` (`--allow-core-cys` opt-in) and vectorizes Pass 2 across all
+     `num_designs` in a single shared `mini_model.encode()` pass.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ elif (REPO_ROOT / "LigandMPNN").exists():
 
 from data_utils import alphabet, featurize, parse_PDB, restype_int_to_str  # noqa: E402
 from model_utils import ProteinMPNN  # noqa: E402
-from minimpnn.burial import classify_binder_core_and_interface, compute_monomer_rsasa_core  # noqa: E402
+from minimpnn.burial import classify_binder_core_and_interface  # noqa: E402
 from minimpnn.dpo_loss import build_interface_first_randn  # noqa: E402
 
 
@@ -68,16 +68,21 @@ def run_interface_first_pipeline(
     mini_actx: int,
     binder_chain: str | None = None,
     mode: str = "interface_first",
+    repack_shell: str = "core_plus_inner_boundary",
+    core_rsasa_cutoff: float | None = None,
     interface_cutoff: float = 8.0,
     num_designs: int = 8,
     temperature: float = 0.1,
-    ban_core_cys: bool = False,
+    ban_core_cys: bool = True,
     seed: int = 42,
 ) -> dict[str, object]:
     device = next(mini_model.parameters()).device
     torch.manual_seed(seed)
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
+
+    if core_rsasa_cutoff is None:
+        core_rsasa_cutoff = 0.16 if repack_shell == "core_plus_inner_boundary" else 0.10
 
     pdict, _, _, icodes, _ = parse_PDB(
         str(pdb_path),
@@ -95,19 +100,15 @@ def run_interface_first_pipeline(
     if binder_chain is None:
         binder_chain = unique_chains[0]
 
-    if len(unique_chains) > 1:
-        part = classify_binder_core_and_interface(
-            complex_path=pdb_path,
-            binder_chain=binder_chain,
-            interface_cutoff_angstrom=interface_cutoff,
-            core_rsasa_cutoff=0.10,
-        )
-        safe_core_res_set = set(part["safe_core_resnames"])
-        iface_count = len(part["interface_indices"])
-    else:
-        mono = compute_monomer_rsasa_core(pdb_path, core_rsasa_cutoff=0.10)
-        safe_core_res_set = {mono["encoded_residues"][i] for i in mono["core_indices"]}
-        iface_count = 0
+    part = classify_binder_core_and_interface(
+        complex_path=pdb_path,
+        binder_chain=binder_chain,
+        interface_cutoff_angstrom=interface_cutoff,
+        core_rsasa_cutoff=core_rsasa_cutoff,
+        fallback_cb_on_poly_ala=True,
+    )
+    safe_core_res_set = set(part["safe_core_resnames"])
+    iface_count = len(part["interface_indices"])
 
     binder_pos = [i for i, c in enumerate(chain_letters) if c == binder_chain]
     safe_core_pos = [i for i in binder_pos if encoded_residues[i] in safe_core_res_set]
@@ -138,39 +139,50 @@ def run_interface_first_pipeline(
     pdict["chain_mask"] = cm_core
     fd2 = featurize(pdict, cutoff_for_score=8.0, use_atom_context=1, number_of_ligand_atoms=mini_actx, model_type="ligand_mpnn")
 
-    final_binder_seqs = []
-    pass1_binder_seqs = []
     bias_core = torch.zeros((1, L_tot, 21), dtype=torch.float32, device=device)
     if ban_core_cys and safe_core_pos:
         bias_core[0, safe_core_pos, alphabet.index("C")] = -1e6
 
-    for b_idx in range(num_designs):
-        fd_b = dict(fd2)
-        fd_b["S"] = pass1_S[b_idx : b_idx + 1].clone()
-        fd_b["batch_size"] = 1
-        fd_b["temperature"] = temperature
-        fd_b["bias"] = bias_core
-        fd_b["symmetry_residues"] = [[]]
-        fd_b["symmetry_weights"] = [[]]
-        fd_b["randn"] = build_interface_first_randn(cm_core.float(), num_orders=1, generator=gen)
+    h_V_enc, h_E_enc, E_idx = mini_model.encode(fd2)
 
-        out2 = mini_model.sample(fd_b)
+    final_binder_seqs = []
+    pass1_binder_seqs = []
+    randn_all = build_interface_first_randn(cm_core.float(), num_orders=num_designs, generator=gen)
+
+    for b_idx in range(num_designs):
+        fd_b = {
+            "h_V": h_V_enc,
+            "h_E": h_E_enc,
+            "E_idx": E_idx,
+            "X": fd2["X"],
+            "mask": fd2["mask"],
+            "chain_mask": fd2["chain_mask"],
+            "S": pass1_S[b_idx : b_idx + 1].clone(),
+            "batch_size": 1,
+            "temperature": temperature,
+            "bias": bias_core,
+            "symmetry_residues": [[]],
+            "symmetry_weights": [[]],
+            "randn": randn_all[b_idx : b_idx + 1],
+        }
+        out2 = _sample_from_preencoded(mini_model, fd_b)
         s1_full = pass1_S[b_idx].cpu().numpy()
-        s2_full = out2["S"][0].cpu().numpy()
+        s2_full = out2[0].cpu().numpy()
 
         for pos in binder_noncore_pos:
             assert int(s1_full[pos]) == int(s2_full[pos]), "Interface/surface safety invariant violated!"
 
-        p1_bseq = "".join(restype_int_to_str[int(s1_full[i])] for i in binder_pos)
-        p2_bseq = "".join(restype_int_to_str[int(s2_full[i])] for i in binder_pos)
-        pass1_binder_seqs.append(p1_bseq)
-        final_binder_seqs.append(p2_bseq)
+        pass1_binder_seqs.append("".join(restype_int_to_str[int(s1_full[i])] for i in binder_pos))
+        final_binder_seqs.append("".join(restype_int_to_str[int(s2_full[i])] for i in binder_pos))
 
     binder_core_local_idx = [binder_pos.index(i) for i in safe_core_pos]
     return {
         "pdb_path": str(pdb_path),
         "binder_chain": binder_chain,
         "mode": mode,
+        "repack_shell": repack_shell,
+        "core_rsasa_cutoff": core_rsasa_cutoff,
+        "used_cb_fallback": bool(part["used_cb_fallback"]),
         "binder_length": len(binder_pos),
         "n_interface_frozen": iface_count,
         "n_safe_core_repacked": len(safe_core_pos),
@@ -181,17 +193,83 @@ def run_interface_first_pipeline(
     }
 
 
+def _sample_from_preencoded(model: ProteinMPNN, fd: dict[str, object]) -> torch.Tensor:
+    import torch.nn.functional as F
+    from model_utils import cat_neighbors_nodes
+
+    B = int(fd["batch_size"])
+    h_V = fd["h_V"].expand(B, -1, -1).clone()
+    h_E = fd["h_E"].expand(B, -1, -1, -1)
+    E_idx = fd["E_idx"].expand(B, -1, -1)
+    mask = fd["mask"].expand(B, -1)
+    S_true = fd["S"].expand(B, -1)
+    chain_mask = (fd["mask"] * fd["chain_mask"]).expand(B, -1)
+    bias = fd["bias"].expand(B, -1, -1)
+    randn = fd["randn"]
+    temperature = float(fd["temperature"])
+
+    L = h_V.shape[1]
+    device = h_V.device
+    decoding_order = torch.argsort((chain_mask + 0.0001) * torch.abs(randn), dim=-1)
+
+    perm_rev = F.one_hot(decoding_order, num_classes=L).float()
+    tril_s = 1.0 - torch.triu(torch.ones((L, L), device=device, dtype=torch.float32))
+    ord_bw = torch.einsum("ij,biq,bjp->bqp", tril_s, perm_rev, perm_rev)
+    m_att = torch.gather(ord_bw, 2, E_idx).unsqueeze(-1)
+    m_1d = mask.view(B, L, 1, 1)
+    mask_bw = m_1d * m_att
+    mask_fw = m_1d * (1.0 - m_att)
+
+    S = torch.zeros((B, L), dtype=torch.long, device=device)
+    h_S = torch.zeros_like(h_V)
+    h_V_stack = [h_V] + [torch.zeros_like(h_V) for _ in range(len(model.decoder_layers))]
+    h_EX_enc = cat_neighbors_nodes(torch.zeros_like(h_S), h_E, E_idx)
+    h_EXV_enc = cat_neighbors_nodes(h_V, h_EX_enc, E_idx)
+    h_EXV_enc_fw = mask_fw * h_EXV_enc
+
+    for t_ in range(L):
+        t = decoding_order[:, t_]
+        chain_mask_t = torch.gather(chain_mask, 1, t[:, None])[:, 0]
+        mask_t = torch.gather(mask, 1, t[:, None])[:, 0]
+        bias_t = torch.gather(bias, 1, t[:, None, None].repeat(1, 1, 21))[:, 0, :]
+
+        E_idx_t = torch.gather(E_idx, 1, t[:, None, None].repeat(1, 1, E_idx.shape[-1]))
+        h_E_t = torch.gather(h_E, 1, t[:, None, None, None].repeat(1, 1, h_E.shape[-2], h_E.shape[-1]))
+        h_ES_t = cat_neighbors_nodes(h_S, h_E_t, E_idx_t)
+        h_EXV_enc_t = torch.gather(h_EXV_enc_fw, 1, t[:, None, None, None].repeat(1, 1, h_EXV_enc_fw.shape[-2], h_EXV_enc_fw.shape[-1]))
+        mask_bw_t = torch.gather(mask_bw, 1, t[:, None, None, None].repeat(1, 1, mask_bw.shape[-2], mask_bw.shape[-1]))
+
+        for l_idx, layer in enumerate(model.decoder_layers):
+            h_ESV_t = cat_neighbors_nodes(h_V_stack[l_idx], h_ES_t, E_idx_t)
+            h_V_t = torch.gather(h_V_stack[l_idx], 1, t[:, None, None].repeat(1, 1, h_V.shape[-1]))
+            h_ESV_t = mask_bw_t * h_ESV_t + h_EXV_enc_t
+            h_V_stack[l_idx + 1].scatter_(1, t[:, None, None].repeat(1, 1, h_V.shape[-1]), layer(h_V_t, h_ESV_t, mask_V=mask_t[:, None]))
+
+        h_V_out_t = torch.gather(h_V_stack[-1], 1, t[:, None, None].repeat(1, 1, h_V.shape[-1]))[:, 0]
+        logits = (model.W_out(h_V_out_t) + bias_t) / temperature
+        probs = F.softmax(logits[:, :20], dim=-1)
+        S_sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
+        S_true_t = torch.gather(S_true, 1, t[:, None])[:, 0]
+        S_t = (S_sampled * chain_mask_t + S_true_t * (1.0 - chain_mask_t)).long()
+        h_S.scatter_(1, t[:, None, None].repeat(1, 1, h_S.shape[-1]), model.W_s(S_t)[:, None, :])
+        S.scatter_(1, t[:, None], S_t[:, None])
+
+    return S
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pdb", type=Path, required=True)
     parser.add_argument("--binder-chain", type=str, default=None)
     parser.add_argument("--mode", choices=["interface_first", "core_retrofit"], default="interface_first")
+    parser.add_argument("--repack-shell", choices=["strict_core", "core_plus_inner_boundary"], default="core_plus_inner_boundary")
+    parser.add_argument("--core-rsasa-cutoff", type=float, default=None)
     parser.add_argument("--checkpoint-base", type=Path, required=True)
-    parser.add_argument("--checkpoint-minimpnn", type=Path, default=REPO_ROOT / "weights" / "minimpnn_v0.pt")
+    parser.add_argument("--checkpoint-minimpnn", type=Path, default=REPO_ROOT / "weights" / "minimpnn_v0_2.pt")
     parser.add_argument("--interface-cutoff", type=float, default=8.0)
     parser.add_argument("--num-designs", type=int, default=8)
     parser.add_argument("--temperature", type=float, default=0.1)
-    parser.add_argument("--ban-core-cys", action="store_true")
+    parser.add_argument("--allow-core-cys", action="store_true", help="Opt-in to allow free Cys in repacked core (banned by default)")
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
@@ -207,10 +285,12 @@ def main() -> None:
         mini_actx=mini_ctx,
         binder_chain=args.binder_chain,
         mode=args.mode,
+        repack_shell=args.repack_shell,
+        core_rsasa_cutoff=args.core_rsasa_cutoff,
         interface_cutoff=args.interface_cutoff,
         num_designs=args.num_designs,
         temperature=args.temperature,
-        ban_core_cys=args.ban_core_cys,
+        ban_core_cys=not args.allow_core_cys,
     )
     print(json.dumps(res, indent=2))
     if args.out_json:

@@ -1,14 +1,4 @@
-"""Decoder-Only Low-Rank Adaptation (LoRA) for ProteinMPNN / LigandMPNN.
-
-Freezes 100% of geometric/ligand/inter-chain feature extractors (`features`, `W_e`, `W_v`,
-`W_s`, `encoder_layers`, `context_encoder_layers`, `y_context_encoder_layers`) and injects
-low-rank adapters ONLY into `decoder_layers` (`W1, W2, W3, dense.W_in, dense.W_out`) and
-`W_out` (~59.5k trainable parameters out of 2.68M = 2.22%).
-
-At export time, `export_merged_ligandmpnn_checkpoint` merges `W_base + (alpha/r) * B @ A`
-algebraically back into a standard `LigandMPNN` `.pt` checkpoint file with zero runtime
-overhead or code changes required in downstream pipelines.
-"""
+"""Decoder-Only Low-Rank Adaptation (LoRA) for ProteinMPNN / LigandMPNN (v0.2)."""
 
 from __future__ import annotations
 
@@ -51,8 +41,8 @@ class LoRALinear(nn.Module):
         lora_out = F.linear(F.linear(self.lora_dropout(x), self.lora_A), self.lora_B) * self.scaling
         return base_out + lora_out
 
-    def merged_linear(self) -> nn.Linear:
-        """Return a standard `nn.Linear` with `W = W_base + scaling * (B @ A)`."""
+    def merged_linear(self, lora_scale: float = 1.0) -> nn.Linear:
+        """Return a standard `nn.Linear` with `W = W_base + (lora_scale * scaling) * (B @ A)`."""
         merged = nn.Linear(
             self.in_features,
             self.out_features,
@@ -61,7 +51,7 @@ class LoRALinear(nn.Module):
             dtype=self.base.weight.dtype,
         )
         with torch.no_grad():
-            delta_w = (self.lora_B @ self.lora_A) * self.scaling
+            delta_w = (self.lora_B @ self.lora_A) * (self.scaling * float(lora_scale))
             merged.weight.copy_(self.base.weight + delta_w)
             if self.base.bias is not None:
                 merged.bias.copy_(self.base.bias)
@@ -96,14 +86,12 @@ def inject_decoder_lora(
 
 
 def count_trainable_parameters(model: nn.Module) -> tuple[int, int]:
-    """Return `(trainable_params, total_params)`."""
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total = sum(p.numel() for p in model.parameters())
     return trainable, total
 
 
 def lora_l2_penalty(model: nn.Module) -> torch.Tensor:
-    """Compute explicit L2-SP norm `sum ||delta_W||_F^2` across all LoRALinear adapters."""
     reg = torch.tensor(0.0, device=next(model.parameters()).device)
     for mod in model.modules():
         if isinstance(mod, LoRALinear):
@@ -112,20 +100,19 @@ def lora_l2_penalty(model: nn.Module) -> torch.Tensor:
     return reg
 
 
-def merge_lora_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Build a standard `ProteinMPNN` `model_state_dict` with all LoRA adapters merged."""
+def merge_lora_state_dict(model: nn.Module, lora_scale: float = 1.0) -> dict[str, torch.Tensor]:
     cloned = copy.deepcopy(model)
     for dec_layer in cloned.decoder_layers:
         for attr in ("W1", "W2", "W3"):
             mod = getattr(dec_layer, attr)
             if isinstance(mod, LoRALinear):
-                setattr(dec_layer, attr, mod.merged_linear())
+                setattr(dec_layer, attr, mod.merged_linear(lora_scale=lora_scale))
         for dense_attr in ("W_in", "W_out"):
             mod = getattr(dec_layer.dense, dense_attr)
             if isinstance(mod, LoRALinear):
-                setattr(dec_layer.dense, dense_attr, mod.merged_linear())
+                setattr(dec_layer.dense, dense_attr, mod.merged_linear(lora_scale=lora_scale))
     if isinstance(cloned.W_out, LoRALinear):
-        cloned.W_out = cloned.W_out.merged_linear()
+        cloned.W_out = cloned.W_out.merged_linear(lora_scale=lora_scale)
     return cloned.state_dict()
 
 
@@ -133,12 +120,15 @@ def export_merged_ligandmpnn_checkpoint(
     lora_model: nn.Module,
     base_checkpoint_path: Path,
     output_checkpoint_path: Path,
+    lora_scale: float = 1.0,
     metadata: dict[str, object] | None = None,
 ) -> None:
-    """Save a 100% drop-in compatible `LigandMPNN` `.pt` checkpoint file."""
     ckpt = torch.load(str(base_checkpoint_path), map_location="cpu")
-    ckpt["model_state_dict"] = {k: v.cpu() for k, v in merge_lora_state_dict(lora_model).items()}
-    if metadata is not None:
-        ckpt["minimpnn_metadata"] = metadata
+    ckpt["model_state_dict"] = {
+        k: v.cpu() for k, v in merge_lora_state_dict(lora_model, lora_scale=lora_scale).items()
+    }
+    meta = dict(metadata or {})
+    meta["lora_scale"] = float(lora_scale)
+    ckpt["minimpnn_metadata"] = meta
     output_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(ckpt, str(output_checkpoint_path))

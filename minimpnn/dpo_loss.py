@@ -1,21 +1,4 @@
-"""Mathematically Exact Interface/Surface-First Conditional Core DPO Loss for LigandMPNN.
-
-Resolves all Reviewer #2 [P0] mathematical critiques:
-1. Exact Conditional Chain-Rule Factorization (`Interface-First -> Core-Second`):
-   Forces 100% of non-core tokens (`~core_mask`: binding interface, surface, boundary)
-   to decode strictly BEFORE `core_mask` tokens across `M >= 4` synchronized random core
-   permutations. Because `y_win` and `y_lose` are identical on `~core_mask`, summing
-   log-probabilities over `core_mask` yields the exact normalized conditional distribution
-   `log pi_theta(y_core | y_fixed_noncore, X)` with ZERO partition-function leakage.
-2. Shared Noisy Encoder & Permutations:
-   Runs the frozen geometric/ligand Encoder ONCE per backbone with shared Gaussian
-   coordinate noise (`augment_eps = 0.15 A`) and shares identical `(h_V_enc, h_E_enc, E_idx,
-   mask_bw, mask_fw)` across `(policy_win, policy_lose, ref_win, ref_lose)`.
-3. Hamming-Scaled Margin + Symmetric Non-Core KL + Free-Cys Guard:
-   Normalizes log-ratios by `d_H(y_w, y_l)^0.5`, applies symmetric KL regularization on
-   both `win` and `lose` non-core positions over the 20 standard amino acids, and penalizes
-   any upward drift in buried free-Cysteine probability relative to `pi_ref`.
-"""
+"""Mathematically Exact 20-AA Per-Order Interface/Surface-First Conditional Core DPO Loss (v0.2)."""
 
 from __future__ import annotations
 
@@ -51,15 +34,16 @@ def decode_with_shared_encoder(
     mask: torch.Tensor,
     core_mask: torch.Tensor,
     randn: torch.Tensor,
+    use_20aa_vocab: bool = True,
 ) -> torch.Tensor:
-    """Run MPNN's autoregressive Decoder across `M = randn.shape[0]` permutations sharing `(h_V_enc, h_E_enc, E_idx)`."""
-    from model_utils import cat_neighbors_nodes  # official LigandMPNN helper
+    """Run MPNN's autoregressive Decoder across `M = randn.shape[0]` orders sharing `(h_V_enc, h_E_enc, E_idx)`."""
+    from model_utils import cat_neighbors_nodes
 
     m_orders, seq_len = randn.shape
     device = S_true.device
 
     chain_m = (mask * core_mask.float()).expand(m_orders, seq_len)
-    decoding_order = torch.argsort((chain_m + 0.0001) * torch.abs(randn), dim=-1)  # (M, L)
+    decoding_order = torch.argsort((chain_m + 0.0001) * torch.abs(randn), dim=-1)
 
     E_idx_m = E_idx.expand(m_orders, -1, -1)
     perm_rev = F.one_hot(decoding_order, num_classes=seq_len).float()
@@ -89,6 +73,8 @@ def decode_with_shared_encoder(
         h_V = layer(h_V, h_ESV, mask_m)
 
     logits = model.W_out(h_V)
+    if use_20aa_vocab:
+        return F.log_softmax(logits[:, :, :20], dim=-1)
     return F.log_softmax(logits, dim=-1)
 
 
@@ -101,67 +87,69 @@ def exact_conditional_core_dpo_loss(
     lose_seq: torch.Tensor,
     core_mask: torch.Tensor,
     noncore_mask: torch.Tensor | None = None,
-    beta: float = 0.2,
-    hamming_power: float = 0.5,
-    surface_kl_weight: float = 0.20,
+    beta: float = 0.55,
+    hamming_power: float = 0.0,
+    core_kl_weight: float = 0.12,
+    surface_kl_weight: float = 0.05,
     cys_token_idx: int = 1,
-    free_cys_penalty_weight: float = 0.10,
+    free_cys_penalty_weight: float = 0.25,
 ) -> dict[str, torch.Tensor]:
-    """Compute exact conditional DPO loss averaged over `M` synchronized permutations."""
-    m_batch, seq_len, _ = policy_win_log_probs.shape
-    win_s = win_seq.expand(m_batch, seq_len)
-    lose_s = lose_seq.expand(m_batch, seq_len)
+    """Compute unbiased per-order conditional DPO loss + token-level Core KL + Free-Cys guard."""
+    p_w20 = F.log_softmax(policy_win_log_probs[:, :, :20], dim=-1) if policy_win_log_probs.shape[-1] > 20 else policy_win_log_probs
+    p_l20 = F.log_softmax(policy_lose_log_probs[:, :, :20], dim=-1) if policy_lose_log_probs.shape[-1] > 20 else policy_lose_log_probs
+    r_w20 = (F.log_softmax(ref_win_log_probs[:, :, :20], dim=-1) if ref_win_log_probs.shape[-1] > 20 else ref_win_log_probs).detach()
+    r_l20 = (F.log_softmax(ref_lose_log_probs[:, :, :20], dim=-1) if ref_lose_log_probs.shape[-1] > 20 else ref_lose_log_probs).detach()
+
+    m_batch, seq_len, _ = p_w20.shape
+    win_s = win_seq.clamp(max=19).expand(m_batch, seq_len)
+    lose_s = lose_seq.clamp(max=19).expand(m_batch, seq_len)
     c_mask = core_mask.float().expand(m_batch, seq_len)
 
-    pi_win_tok = torch.gather(policy_win_log_probs, -1, win_s.unsqueeze(-1)).squeeze(-1)
-    pi_lose_tok = torch.gather(policy_lose_log_probs, -1, lose_s.unsqueeze(-1)).squeeze(-1)
-    ref_win_tok = torch.gather(ref_win_log_probs, -1, win_s.unsqueeze(-1)).squeeze(-1).detach()
-    ref_lose_tok = torch.gather(ref_lose_log_probs, -1, lose_s.unsqueeze(-1)).squeeze(-1).detach()
+    pi_win_m = (torch.gather(p_w20, -1, win_s.unsqueeze(-1)).squeeze(-1) * c_mask).sum(dim=-1)
+    pi_lose_m = (torch.gather(p_l20, -1, lose_s.unsqueeze(-1)).squeeze(-1) * c_mask).sum(dim=-1)
+    ref_win_m = (torch.gather(r_w20, -1, win_s.unsqueeze(-1)).squeeze(-1) * c_mask).sum(dim=-1)
+    ref_lose_m = (torch.gather(r_l20, -1, lose_s.unsqueeze(-1)).squeeze(-1) * c_mask).sum(dim=-1)
 
-    pi_win = (pi_win_tok * c_mask).sum(dim=-1).mean()
-    pi_lose = (pi_lose_tok * c_mask).sum(dim=-1).mean()
-    ref_win = (ref_win_tok * c_mask).sum(dim=-1).mean()
-    ref_lose = (ref_lose_tok * c_mask).sum(dim=-1).mean()
+    scale = 1.0
+    if hamming_power != 0.0:
+        n_diffs = ((win_s[0] != lose_s[0]) & (c_mask[0] > 0.5)).float().sum().clamp(min=1.0)
+        scale = float(1.0 / (n_diffs.item() ** hamming_power))
 
-    n_diffs = ((win_s[0] != lose_s[0]) & (c_mask[0] > 0.5)).float().sum().clamp(min=1.0)
-    scale = 1.0 / (n_diffs ** hamming_power)
+    logits_m = beta * scale * ((pi_win_m - ref_win_m) - (pi_lose_m - ref_lose_m))
+    dpo = -F.logsigmoid(logits_m).mean()
+    mean_logit = logits_m.mean()
 
-    win_logratio = (pi_win - ref_win) * scale
-    lose_logratio = (pi_lose - ref_lose) * scale
-    logit = beta * (win_logratio - lose_logratio)
+    c_denom = c_mask.sum(dim=-1).clamp(min=1.0)
+    kl_core = torch.tensor(0.0, device=p_w20.device)
+    if core_kl_weight > 0.0:
+        kl_cw = ((r_w20.exp() * (r_w20 - p_w20)).sum(dim=-1) * c_mask).sum(dim=-1) / c_denom
+        kl_cl = ((r_l20.exp() * (r_l20 - p_l20)).sum(dim=-1) * c_mask).sum(dim=-1) / c_denom
+        kl_core = 0.5 * (kl_cw.mean() + kl_cl.mean())
 
-    dpo = -F.logsigmoid(logit)
-
-    kl_surf = torch.tensor(0.0, device=policy_win_log_probs.device)
+    kl_surf = torch.tensor(0.0, device=p_w20.device)
     if noncore_mask is not None and surface_kl_weight > 0.0:
         nc_mask = noncore_mask.float().expand(m_batch, seq_len)
-        denom = nc_mask.sum(dim=-1).clamp(min=1.0)
+        nc_denom = nc_mask.sum(dim=-1).clamp(min=1.0)
+        kl_sw = ((r_w20.exp() * (r_w20 - p_w20)).sum(dim=-1) * nc_mask).sum(dim=-1) / nc_denom
+        kl_sl = ((r_l20.exp() * (r_l20 - p_l20)).sum(dim=-1) * nc_mask).sum(dim=-1) / nc_denom
+        kl_surf = 0.5 * (kl_sw.mean() + kl_sl.mean())
 
-        p_w20 = F.log_softmax(policy_win_log_probs[:, :, :20], dim=-1)
-        p_l20 = F.log_softmax(policy_lose_log_probs[:, :, :20], dim=-1)
-        r_w20 = F.log_softmax(ref_win_log_probs[:, :, :20].detach(), dim=-1)
-        r_l20 = F.log_softmax(ref_lose_log_probs[:, :, :20].detach(), dim=-1)
-
-        kl_w = ((r_w20.exp() * (r_w20 - p_w20)).sum(dim=-1) * nc_mask).sum(dim=-1) / denom
-        kl_l = ((r_l20.exp() * (r_l20 - p_l20)).sum(dim=-1) * nc_mask).sum(dim=-1) / denom
-        kl_surf = 0.5 * (kl_w.mean() + kl_l.mean())
-
-    cys_pen = torch.tensor(0.0, device=policy_win_log_probs.device)
+    cys_pen = torch.tensor(0.0, device=p_w20.device)
     if free_cys_penalty_weight > 0.0:
-        c_denom = c_mask.sum(dim=-1).clamp(min=1.0)
-        cys_excess_w = F.relu(policy_win_log_probs[:, :, cys_token_idx] - ref_win_log_probs[:, :, cys_token_idx].detach())
-        cys_excess_l = F.relu(policy_lose_log_probs[:, :, cys_token_idx] - ref_lose_log_probs[:, :, cys_token_idx].detach())
+        cys_excess_w = F.relu(p_w20[:, :, cys_token_idx] - r_w20[:, :, cys_token_idx])
+        cys_excess_l = F.relu(p_l20[:, :, cys_token_idx] - r_l20[:, :, cys_token_idx])
         cys_pen = 0.5 * (
             ((cys_excess_w.pow(2) * c_mask).sum(dim=-1) / c_denom).mean()
             + ((cys_excess_l.pow(2) * c_mask).sum(dim=-1) / c_denom).mean()
         )
 
-    total = dpo + surface_kl_weight * kl_surf + free_cys_penalty_weight * cys_pen
+    total = dpo + core_kl_weight * kl_core + surface_kl_weight * kl_surf + free_cys_penalty_weight * cys_pen
     return {
         "loss": total,
         "dpo_loss": dpo.detach(),
-        "reward_margin": logit.detach(),
-        "accuracy": (logit.detach() > 0.0).float(),
+        "reward_margin": mean_logit.detach(),
+        "accuracy": (mean_logit.detach() > 0.0).float(),
+        "kl_core": kl_core.detach(),
         "kl_surface": kl_surf.detach(),
         "cys_penalty": cys_pen.detach(),
     }

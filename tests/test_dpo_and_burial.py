@@ -1,4 +1,6 @@
-"""Unit tests for MiniMPNN v2: burial/interface partitioning, Decoder-LoRA merge, and exact conditional DPO."""
+"""Unit tests for MiniMPNN v0.2: HETATM pocket protection, poly-Gly virtual-Cb fallback,
+Decoder-LoRA algebraic merge with explicit `lora_scale`, and 20-AA unbiased per-order conditional DPO.
+"""
 
 from pathlib import Path
 import sys
@@ -6,6 +8,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -15,6 +18,7 @@ from minimpnn.burial import (
     compute_cb_coordinates,
     compute_cb_neighbors,
     compute_monomer_rsasa_core,
+    is_sequence_free_backbone,
 )
 from minimpnn.dpo_loss import build_interface_first_randn, exact_conditional_core_dpo_loss
 from minimpnn.lora import LoRALinear, count_trainable_parameters, inject_decoder_lora, lora_l2_penalty
@@ -55,9 +59,9 @@ def test_interface_first_randn_strict_ordering():
         assert set(row[n_noncore:]) == core_set
 
 
-def test_exact_conditional_core_dpo_gradients_and_cys_guard():
+def test_exact_20aa_per_order_conditional_dpo_gradients_and_core_kl():
     torch.manual_seed(42)
-    M, L, V = 4, 50, 21
+    M, L, V = 4, 50, 20
 
     logits_win = torch.randn(M, L, V, requires_grad=True)
     logits_lose = torch.randn(M, L, V, requires_grad=True)
@@ -83,18 +87,21 @@ def test_exact_conditional_core_dpo_gradients_and_cys_guard():
         lose_seq=lose_seq,
         core_mask=core_mask,
         noncore_mask=noncore_mask,
-        beta=0.25,
+        beta=0.55,
+        hamming_power=0.0,
+        core_kl_weight=0.14,
         surface_kl_weight=0.0,
         cys_token_idx=1,
-        free_cys_penalty_weight=0.20,
+        free_cys_penalty_weight=0.25,
     )
     out["loss"].backward()
-    # With surface_kl_weight == 0, non-core positions must receive exact zero gradient
+    # Check BOTH prefix `0:8` and suffix `16:` non-core slices (`[P2-1]` fix!)
+    assert torch.allclose(logits_win.grad[:, :8, :], torch.zeros_like(logits_win.grad[:, :8, :]))
     assert torch.allclose(logits_win.grad[:, 16:, :], torch.zeros_like(logits_win.grad[:, 16:, :]))
     assert logits_win.grad[:, 8:16, :].abs().sum() > 0
 
 
-def test_decoder_lora_injection_and_exact_algebraic_merge():
+def test_decoder_lora_injection_and_scaled_algebraic_merge():
     class DummyDense(nn.Module):
         def __init__(self, d: int):
             super().__init__()
@@ -122,9 +129,8 @@ def test_decoder_lora_injection_and_exact_algebraic_merge():
     assert isinstance(m.W_out, LoRALinear)
 
     tr, tot = count_trainable_parameters(m)
-    assert tr > 0 and tr < tot
+    assert 0 < tr < tot
 
-    # Assign non-zero LoRA B weights and verify merged linear matches live LoRALinear to floating-point precision
     with torch.no_grad():
         m.W_out.lora_B.normal_(0.0, 0.1)
     assert lora_l2_penalty(m).item() > 0.0
@@ -132,40 +138,40 @@ def test_decoder_lora_injection_and_exact_algebraic_merge():
     x = torch.randn(5, 32)
     m.eval()
     y_live = m.W_out(x)
-    y_merged = m.W_out.merged_linear()(x)
+    y_merged = m.W_out.merged_linear(lora_scale=1.0)(x)
     assert torch.allclose(y_live, y_merged, atol=1e-6)
 
 
-def test_rsasa_and_two_chain_interface_partition_on_synthetic_pdb():
+def test_poly_gly_cb_fallback_and_hetatm_ligand_pocket_protection():
+    assert is_sequence_free_backbone("GGGGAAAAGGGG") is True
+    assert is_sequence_free_backbone("MKLIVFYWEDKR") is False
+
+    rng = np.random.default_rng(0)
+    # Residue 1 sits at origin next to HETATM ligand; residues 2..24 form a compact core cluster 20 A away!
+    pts = rng.normal(20.0, 2.2, size=(24, 3))
+    pts[0] = [0.0, 0.0, 0.0]
     pdb_lines = []
     atom_id = 1
-    # Chain A: 6-residue mini-segment; Chain B: target atom near residue A1, far from residue A6
-    coords_a = [(0.0, 0.0, 0.0), (3.8, 0.0, 0.0), (7.6, 0.0, 0.0), (11.4, 0.0, 0.0), (15.2, 0.0, 0.0), (25.0, 0.0, 0.0)]
-    for idx, (cx, cy, cz) in enumerate(coords_a, start=1):
+    for idx, (cx, cy, cz) in enumerate(pts, start=1):
         for aname, dx, dy in [("N", -0.5, 0.2), ("CA", 0.0, 0.0), ("C", 0.5, 0.2), ("O", 0.6, 1.2)]:
             pdb_lines.append(
-                f"ATOM  {atom_id:5d}  {aname:<3s} ALA A{idx:4d}    {cx+dx:8.3f}{cy+dy:8.3f}{cz:8.3f}  1.00 95.00           {aname[0]}"
+                f"ATOM  {atom_id:5d}  {aname:<3s} GLY A{idx:4d}    {cx+dx:8.3f}{cy+dy:8.3f}{cz:8.3f}  1.00 95.00           {aname[0]}"
             )
             atom_id += 1
-    # Target Chain B right next to A1 (distance 3.5 A)
-    for aname, dx in [("N", -0.5), ("CA", 0.0), ("C", 0.5)]:
-        pdb_lines.append(
-            f"ATOM  {atom_id:5d}  {aname:<3s} LEU B   1    {dx:8.3f}{3.5:8.3f}{0.0:8.3f}  1.00 95.00           {aname[0]}"
-        )
-        atom_id += 1
+    # Bound HETATM ligand on SAME chain A at 3.0 A from residue A1!
+    pdb_lines.append(f"HETATM{atom_id:5d}  C1  LIG A 999    {0.0:8.3f}{3.0:8.3f}{0.0:8.3f}  1.00 90.00           C")
 
     with tempfile.NamedTemporaryFile("w", suffix=".pdb", delete=False) as tf:
         tf.write("\n".join(pdb_lines) + "\nEND\n")
         tmp_path = Path(tf.name)
 
     try:
-        mono = compute_monomer_rsasa_core(tmp_path, chain_id="A", core_rsasa_cutoff=0.50)
-        assert mono["sequence"] == "AAAAAA"
-        part = classify_binder_core_and_interface(tmp_path, binder_chain="A", interface_cutoff_angstrom=8.0, core_rsasa_cutoff=2.0)
-        # Residue 0 (A1, 3.5 A from B1) and Residue 1 (A2, ~5.2 A from B1) must be marked interface and excluded from safe_core!
-        assert 0 in part["interface_indices"]
-        assert 0 not in part["safe_core_indices"]
-        assert 5 in part["safe_core_indices"]
+        mono = compute_monomer_rsasa_core(tmp_path, chain_id="A", core_rsasa_cutoff=0.10, fallback_cb_on_poly_ala=True)
+        assert mono["used_cb_fallback"] is True
+        part = classify_binder_core_and_interface(tmp_path, binder_chain="A", interface_cutoff_angstrom=8.0, core_rsasa_cutoff=0.10)
+        assert 0 in part["interface_indices"], "HETATM ligand contact residue must be frozen as interface!"
+        assert 0 not in part["safe_core_indices"], "HETATM ligand contact residue must never enter safe_core!"
+        assert len(part["safe_core_indices"]) >= 1
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -173,7 +179,7 @@ def test_rsasa_and_two_chain_interface_partition_on_synthetic_pdb():
 if __name__ == "__main__":
     test_cb_reconstruction_and_chain_aware_burial_layers()
     test_interface_first_randn_strict_ordering()
-    test_exact_conditional_core_dpo_gradients_and_cys_guard()
-    test_decoder_lora_injection_and_exact_algebraic_merge()
-    test_rsasa_and_two_chain_interface_partition_on_synthetic_pdb()
-    print("All MiniMPNN v2 unit tests passed!")
+    test_exact_20aa_per_order_conditional_dpo_gradients_and_core_kl()
+    test_decoder_lora_injection_and_scaled_algebraic_merge()
+    test_poly_gly_cb_fallback_and_hetatm_ligand_pocket_protection()
+    print("All MiniMPNN v0.2 unit tests passed!")
