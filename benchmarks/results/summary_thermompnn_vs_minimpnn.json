@@ -1,0 +1,187 @@
+{
+  "slices": [
+    {
+      "slice": "All 14 PDBs (n=277)",
+      "n": 276,
+      "n_pdbs": 13,
+      "Base_LigandMPNN_spearman": 0.5925,
+      "Base_LigandMPNN_pearson": 0.5416,
+      "Base_LigandMPNN_p": 1.5222034379197125e-27,
+      "MiniMPNN_v0_2_spearman": 0.6391,
+      "MiniMPNN_v0_2_pearson": 0.5719,
+      "MiniMPNN_v0_2_p": 4.405824957429106e-33,
+      "ThermoMPNN_spearman": 0.7683,
+      "ThermoMPNN_pearson": 0.6927,
+      "ThermoMPNN_p": 5.063908609975842e-55
+    },
+    {
+      "slice": "Excl. 1A0N (13 PDBs, n=219)",
+      "n": 218,
+      "n_pdbs": 12,
+      "Base_LigandMPNN_spearman": 0.6247,
+      "Base_LigandMPNN_pearson": 0.5737,
+      "Base_LigandMPNN_p": 5.365614257230999e-25,
+      "MiniMPNN_v0_2_spearman": 0.6751,
+      "MiniMPNN_v0_2_pearson": 0.6184,
+      "MiniMPNN_v0_2_p": 2.3315921230762617e-30,
+      "ThermoMPNN_spearman": 0.7477,
+      "ThermoMPNN_pearson": 0.6806,
+      "ThermoMPNN_p": 2.8316743694920792e-40
+    },
+    {
+      "slice": "Strictly UNSEEN by ThermoMPNN",
+      "n": 269,
+      "n_pdbs": 10,
+      "Base_LigandMPNN_spearman": 0.5993,
+      "Base_LigandMPNN_pearson": 0.5499,
+      "Base_LigandMPNN_p": 1.2695023191101593e-27,
+      "MiniMPNN_v0_2_spearman": 0.6396,
+      "MiniMPNN_v0_2_pearson": 0.5744,
+      "MiniMPNN_v0_2_p": 2.3872305048909567e-32,
+      "ThermoMPNN_spearman": 0.7716,
+      "ThermoMPNN_pearson": 0.7013,
+      "ThermoMPNN_p": 2.1768101702747418e-54
+    }
+  ],
+  "per_protein": [
+    {
+      "pdb_file": "1A0N.pdb",
+      "n": 58,
+      "thermo_status": "UNSEEN",
+      "base_r": 0.2214,
+      "mini_r": 0.3205,
+      "thermo_r": 0.7178
+    },
+    {
+      "pdb_file": "1BNI.pdb",
+      "n": 13,
+      "thermo_status": "UNSEEN",
+      "base_r": 0.7582,
+      "mini_r": 0.5275,
+      "thermo_r": 0.7088
+    },
+    {
+      "pdb_file": "1CHH.pdb",
+      "n": 17,
+      "thermo_status": "UNSEEN",
+      "base_r": 0.875,
+      "mini_r": 0.8603,
+      "thermo_r": 0.8456
+    },
+    {
+      "pdb_file": "1JQZ.pdb",
+      "n": 10,
+      "thermo_status": "UNSEEN",
+      "base_r": -0.4195,
+      "mini_r": -0.2067,
+      "thermo_r": -0.31
+    },
+    {
+      "pdb_file": "1L63.pdb",
+      "n": 108,
+      "thermo_status": "UNSEEN",
+      "base_r": 0.5683,
+      "mini_r": 0.614,
+      "thermo_r": 0.6639
+    },
+    {
+      "pdb_file": "1RGG.pdb",
+      "n": 25,
+      "thermo_status": "UNSEEN",
+      "base_r": 0.8998,
+      "mini_r": 0.9098,
+      "thermo_r": 0.8705
+    },
+    {
+      "pdb_file": "2RN2.pdb",
+      "n": 34,
+      "thermo_status": "UNSEEN",
+      "base_r": 0.1895,
+      "mini_r": 0.2555,
+      "thermo_r": 0.6968
+    }
+  ],
+  "weighted_mean_7_families": {
+    "base": 0.4668,
+    "mini": 0.5123,
+    "thermo": 0.6765
+  },
+  "inter_model_spearman": {
+    "base_vs_mini": 0.8917,
+    "mini_vs_thermo": 0.7419,
+    "base_vs_thermo": 0.6473
+  },
+  "by_swap_class": [
+    {
+      "swap_class": "Ala -> Bulky (Groove/Clash)",
+      "n": 28,
+      "med_dTm": -8.25,
+      "med_base": -5.31,
+      "med_mini": -4.72,
+      "med_thermo": -0.88,
+      "base_r": 0.624,
+      "mini_r": 0.732,
+      "thermo_r": 0.885
+    },
+    {
+      "swap_class": "Bulky -> Ala (Cavity)",
+      "n": 38,
+      "med_dTm": -10.27,
+      "med_base": -5.62,
+      "med_mini": -7.89,
+      "med_thermo": -2.09,
+      "base_r": 0.228,
+      "mini_r": 0.047,
+      "thermo_r": 0.347
+    },
+    {
+      "swap_class": "Bulky -> Bulky (Conservative)",
+      "n": 75,
+      "med_dTm": -3.13,
+      "med_base": -3.81,
+      "med_mini": -2.83,
+      "med_thermo": -0.88,
+      "base_r": 0.43,
+      "mini_r": 0.401,
+      "thermo_r": 0.463
+    },
+    {
+      "swap_class": "Hydro -> Polar/Chg/GP",
+      "n": 40,
+      "med_dTm": -12.3,
+      "med_base": -4.63,
+      "med_mini": -5.35,
+      "med_thermo": -2.18,
+      "base_r": 0.508,
+      "mini_r": 0.448,
+      "thermo_r": 0.532
+    },
+    {
+      "swap_class": "Other",
+      "n": 95,
+      "med_dTm": -2.6,
+      "med_base": -3.68,
+      "med_mini": -3.48,
+      "med_thermo": -0.65,
+      "base_r": 0.675,
+      "mini_r": 0.676,
+      "thermo_r": 0.796
+    }
+  ],
+  "overlap": {
+    "1A0N.pdb": "UNSEEN",
+    "1A5E.pdb": "UNSEEN",
+    "1BNI.pdb": "UNSEEN",
+    "1BNZ.pdb": "UNSEEN",
+    "1CHH.pdb": "UNSEEN",
+    "1H7M.pdb": "UNSEEN",
+    "1I6C.pdb": "IN_THERMOMPNN_VAL",
+    "1JQZ.pdb": "UNSEEN",
+    "1L63.pdb": "UNSEEN",
+    "1MJC.pdb": "MEGASCALE_HOMOLOG",
+    "1QCV.pdb": "UNSEEN",
+    "1RGG.pdb": "UNSEEN",
+    "1VII.pdb": "IN_THERMOMPNN_TRAIN",
+    "2RN2.pdb": "UNSEEN"
+  }
+}

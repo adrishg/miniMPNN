@@ -16,21 +16,22 @@ To eliminate underpacked cavities and floppy `Leu` cores with **zero risk to tar
 
 ## 2. Reviewer-Audited Held-Out Benchmark Summary (`MiniMPNN v0.2`, Clean `lora_scale = 1.0`)
 
-Evaluated on strictly **unbiased (`hard_mine = False`)** held-out `Test` pairs (`< 30.0%` unconditional global sequence identity across all splits; `TM_sym < 0.55` on 3D-disjoint stratum; `0` `FireProtDB` homologs in `Train/Val`):
+Evaluated on the **corrected (`B-factor == 0.0` bug fixed)**, strictly **unbiased (`hard_mine = False`)** held-out `Test` pairs (`n = 609` across `24` scaffolds, `< 30.0%` unconditional global sequence identity across all splits; `TM_sym < 0.55` on 3D-disjoint stratum; `0` `FireProtDB` homologs in `Train/Val`; `0` Rosetta-2017 `HHH_*` bundles in `Train`):
 
 | Benchmark Gate & Metric | Base `LigandMPNN` | `SolubleMPNN` | Heuristic `Ala`-Pen (`-1.2`) | **`MiniMPNN v0.2` ($\lambda=1.0$)** |
 | :--- | :---: | :---: | :---: | :---: |
-| **Gate 1A:** All Unbiased Held-Out Test Pairs (`n=465`) | `77.42%` | `79.14%` | `81.08%` | **`86.24%`** |
-| **Gate 1A:** Strict 3D-Fold-Disjoint (`TM_sym < 0.55`, `n=455`) | `77.80%` | `79.12%` | `81.98%` | **`86.59%`** |
-| **Gate 1A:** Pure *De Novo* Helical Holdout (`<30%` ID, `n=40`) | `75.00%` | `72.50%` | `72.50%` | **`82.50%`** |
-| **Gate 1A:** 2-Mutant Core Epistasis (`n=280`) | `71.07%` | `74.29%` | `75.71%` | **`83.93%`** |
-| **Gate 1A:** Cavity (`Bulky > Ala/Leu`, `n=196`) | `70.92%` | `70.92%` | `85.71%` | **`86.22%`** |
-| **Gate 1A:** Site-Wise Tight Groove (`Ala/Val > Clash`, `n=151`) | `90.07%` | `92.72%` | `81.46%` | **`86.75%`** |
-| **Gate 1B (`All-α` Full-Core $T=0.1$):** `Ile+Val` / `Leu` | `42.0%` / `36.4%` | `44.4%` / `32.3%` | `42.0%` / `36.4%` | **`46.3%` / `28.8%`** |
-| **Gate 1B (All Test Cores):** Global & `8-Å` Over-Stuffing / Free `Cys` | `0.0%` / `0.43%` | `0.0%` / `0.79%` | `0.0%` / `0.65%` | **`0.0%` / `0.00%`** |
-| **Gate 2 (`FireProtDB 2.0`, `n=277` Unique, `rSASA<10%`):** Pooled Spearman `r` | `0.592` ($1.2\times 10^{-27}$) | — | — | **`0.639` ($3.5\times 10^{-33}$)** |
-| **Gate 2 (`FireProtDB 2.0` Excl. `1A0N`, `n=219` Across 13 PDBs):** Spearman `r` | `0.625` ($3.6\times 10^{-25}$) | — | — | **`0.676` ($1.4\times 10^{-30}$)** |
-| **Gate 2 (`1L63` Helical T4 Lysozyme, `n=108` Unique):** Within-Protein `r` | `0.568` | — | — | **`0.614`** |
+| **Gate 1A:** All Unbiased Held-Out Test Pairs (`n=609`, `24` scaffs) | `77.83%` | `78.16%` | `80.62%` | **`89.98%`** |
+| **Gate 1A:** Strict 3D-Fold-Disjoint (`TM_sym < 0.55`, `n=494`) | `79.35%` | `80.16%` | `80.57%` | **`89.07%`** |
+| **Gate 1A:** Pure *De Novo* Helical (`2A3D + 4 HHH_*`, `n=185`) | `74.59%` | `71.89%` | `82.70%` | **`91.35%`** |
+| **Gate 1A:** Zero-Shot Rescued `HHH_*` Only (`4` bundles, `n=145`) | `73.79%` | `71.03%` | `84.14%` | **`92.41%`** |
+| **Gate 1A:** 2-Mutant Core Epistasis (`n=366`) | `72.13%` | `71.86%` | `74.86%` | **`88.25%`** |
+| **Gate 1A:** Cavity (`Bulky > Ala/Leu`, `n=259`) | `71.04%` | `67.95%` | `85.33%` | **`89.96%`** |
+| **Gate 1A:** Site-Wise Tight Groove (`Ala/Val > Clash`, `n=200`) | `90.00%` | `93.50%` | `80.50%` | **`93.00%`** |
+| **Gate 1B (`All-α` Full-Core $T=0.1$, `12` scaffs):** `Ile+Val` / `Leu` | `34.1%` / `25.6%` | `37.3%` / `21.7%` | `33.7%` / `25.6%` | **`38.0%` / `21.8%`** |
+| **Gate 1B (All `27` Test Cores):** Global & `8-Å` Over-Stuffing / Free `Cys` | `0.0%` / `0.34%` | `0.0%` / `0.62%` | `0.0%` / `0.50%` | **`0.0%` / `0.00%`** |
+| **Gate 2 (`FireProtDB 2.0`, `n=277` Unique, `rSASA<10%`):** Pooled Spearman `r` | `0.592` ($1.2\times 10^{-27}$) | — | — | **`0.632` ($2.8\times 10^{-32}$)** |
+| **Gate 2 (`FireProtDB 2.0` Excl. `1A0N`, `n=219` Across 13 PDBs):** Spearman `r` | `0.625` ($3.6\times 10^{-25}$) | — | — | **`0.671` ($5.0\times 10^{-30}$)** |
+| **Gate 2 (`1L63` Helical T4 Lysozyme, `n=108` Unique):** Within-Protein `r` | `0.568` | — | — | **`0.590`** |
 
 ---
 

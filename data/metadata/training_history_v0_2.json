@@ -1,0 +1,124 @@
+{
+  "best_step": 120,
+  "lora_scale": 1.0,
+  "history": [
+    {
+      "step": 0,
+      "val": {
+        "n_pairs": 230,
+        "dpo_loss": 0.6931,
+        "pair_acc_policy": 82.17,
+        "pair_acc_base_ref": 82.17,
+        "b1_cavity_acc": 79.8,
+        "b2_groove_acc": 93.67,
+        "spearman_ddg_policy": 0.2016,
+        "spearman_ddg_base_ref": 0.2016,
+        "mean_kl_core": 0.0,
+        "val_vol_ratio_lam1": 1.024,
+        "val_overstuffed_pct_lam1": 9.38
+      }
+    },
+    {
+      "step": 40,
+      "train_dpo": 0.6584,
+      "val": {
+        "n_pairs": 230,
+        "dpo_loss": 0.6203,
+        "pair_acc_policy": 89.57,
+        "pair_acc_base_ref": 82.17,
+        "b1_cavity_acc": 89.9,
+        "b2_groove_acc": 97.47,
+        "spearman_ddg_policy": 0.192,
+        "spearman_ddg_base_ref": 0.2016,
+        "mean_kl_core": 0.00981,
+        "val_vol_ratio_lam1": 1.0206,
+        "val_overstuffed_pct_lam1": 3.12
+      }
+    },
+    {
+      "step": 80,
+      "train_dpo": 0.4755,
+      "val": {
+        "n_pairs": 230,
+        "dpo_loss": 0.494,
+        "pair_acc_policy": 90.0,
+        "pair_acc_base_ref": 82.17,
+        "b1_cavity_acc": 95.96,
+        "b2_groove_acc": 91.14,
+        "spearman_ddg_policy": 0.1963,
+        "spearman_ddg_base_ref": 0.2016,
+        "mean_kl_core": 0.10471,
+        "val_vol_ratio_lam1": 1.0396,
+        "val_overstuffed_pct_lam1": 12.5
+      }
+    },
+    {
+      "step": 120,
+      "train_dpo": 0.388,
+      "val": {
+        "n_pairs": 230,
+        "dpo_loss": 0.4413,
+        "pair_acc_policy": 93.48,
+        "pair_acc_base_ref": 82.17,
+        "b1_cavity_acc": 95.96,
+        "b2_groove_acc": 98.73,
+        "spearman_ddg_policy": 0.2198,
+        "spearman_ddg_base_ref": 0.2016,
+        "mean_kl_core": 0.10971,
+        "val_vol_ratio_lam1": 1.0248,
+        "val_overstuffed_pct_lam1": 6.25
+      }
+    },
+    {
+      "step": 160,
+      "train_dpo": 0.3287,
+      "val": {
+        "n_pairs": 230,
+        "dpo_loss": 0.4036,
+        "pair_acc_policy": 94.35,
+        "pair_acc_base_ref": 82.17,
+        "b1_cavity_acc": 95.96,
+        "b2_groove_acc": 98.73,
+        "spearman_ddg_policy": 0.2244,
+        "spearman_ddg_base_ref": 0.2016,
+        "mean_kl_core": 0.13296,
+        "val_vol_ratio_lam1": 1.0288,
+        "val_overstuffed_pct_lam1": 12.5
+      }
+    },
+    {
+      "step": 200,
+      "train_dpo": 0.3216,
+      "val": {
+        "n_pairs": 230,
+        "dpo_loss": 0.3951,
+        "pair_acc_policy": 94.35,
+        "pair_acc_base_ref": 82.17,
+        "b1_cavity_acc": 95.96,
+        "b2_groove_acc": 98.73,
+        "spearman_ddg_policy": 0.2228,
+        "spearman_ddg_base_ref": 0.2016,
+        "mean_kl_core": 0.1295,
+        "val_vol_ratio_lam1": 1.0257,
+        "val_overstuffed_pct_lam1": 9.38
+      }
+    },
+    {
+      "step": 240,
+      "train_dpo": 0.3147,
+      "val": {
+        "n_pairs": 230,
+        "dpo_loss": 0.3949,
+        "pair_acc_policy": 94.35,
+        "pair_acc_base_ref": 82.17,
+        "b1_cavity_acc": 95.96,
+        "b2_groove_acc": 98.73,
+        "spearman_ddg_policy": 0.2224,
+        "spearman_ddg_base_ref": 0.2016,
+        "mean_kl_core": 0.12675,
+        "val_vol_ratio_lam1": 1.0224,
+        "val_overstuffed_pct_lam1": 9.38
+      }
+    }
+  ]
+}
