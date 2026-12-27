@@ -9,8 +9,8 @@ Upgrades resolving Reviewer #3 [P0-5], [P1-4], [P2-2]:
   3. Supports `--repack-shell {strict_core,core_plus_inner_boundary}` (`rSASA < 0.10` vs `rSASA < 0.16`,
      both strictly `>= 8.0 A` from target/ligand) to relieve core-boundary steric frustration on
      Alanine-heavy `RFdiffusion` bundles.
-  4. Defaults `ban_core_cys=True` (`--allow-core-cys` opt-in) and vectorizes Pass 2 across all
-     `num_designs` in a single shared `mini_model.encode()` pass.
+  4. Defaults `ban_core_cys=True` (`--allow-core-cys` opt-in) and shares a single `mini_model.encode()`
+     pass across all `num_designs` in Pass 2.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ if LIGANDMPNN_DIR and Path(LIGANDMPNN_DIR).exists():
 elif (REPO_ROOT / "LigandMPNN").exists():
     sys.path.insert(0, str(REPO_ROOT / "LigandMPNN"))
 
-from data_utils import alphabet, featurize, parse_PDB, restype_int_to_str  # noqa: E402
+from data_utils import alphabet, featurize, parse_PDB, restype_int_to_str, restype_str_to_int  # noqa: E402
 from model_utils import ProteinMPNN  # noqa: E402
 from minimpnn.burial import classify_binder_core_and_interface  # noqa: E402
 from minimpnn.dpo_loss import build_interface_first_randn  # noqa: E402
@@ -75,11 +75,19 @@ def run_interface_first_pipeline(
     temperature: float = 0.1,
     ban_core_cys: bool = True,
     seed: int = 42,
+    pass2_model_type: str = "ligand_mpnn",
+    core_ala_bias: float = 0.0,
+    locked_core_resnames: list[str] | None = None,
+    locked_randn: torch.Tensor | None = None,
+    locked_pass1_binder_seqs: list[str] | None = None,
+    use_outer_floodfill: bool = False,
 ) -> dict[str, object]:
     device = next(mini_model.parameters()).device
     torch.manual_seed(seed)
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
+    gen_pass2 = torch.Generator(device=device)
+    gen_pass2.manual_seed(seed + 10007)
 
     if core_rsasa_cutoff is None:
         core_rsasa_cutoff = 0.16 if repack_shell == "core_plus_inner_boundary" else 0.10
@@ -106,8 +114,10 @@ def run_interface_first_pipeline(
         interface_cutoff_angstrom=interface_cutoff,
         core_rsasa_cutoff=core_rsasa_cutoff,
         fallback_cb_on_poly_ala=True,
+        use_outer_floodfill=(use_outer_floodfill and locked_core_resnames is None),
+        pass1_sequence=(locked_pass1_binder_seqs[0] if locked_pass1_binder_seqs else None),
     )
-    safe_core_res_set = set(part["safe_core_resnames"])
+    safe_core_res_set = set(locked_core_resnames) if locked_core_resnames is not None else set(part["safe_core_resnames"])
     iface_count = len(part["interface_indices"])
 
     binder_pos = [i for i, c in enumerate(chain_letters) if c == binder_chain]
@@ -116,10 +126,21 @@ def run_interface_first_pipeline(
     binder_noncore_pos = [i for i in binder_pos if i not in safe_core_set]
 
     pdict["membrane_per_residue_labels"] = torch.zeros(L_tot, dtype=torch.int32, device=device)
+    pdict["chain_mask"] = torch.tensor([1 if c == binder_chain else 0 for c in chain_letters], dtype=torch.int32, device=device)
 
-    if mode == "interface_first":
-        cm_pass1 = torch.tensor([1 if c == binder_chain else 0 for c in chain_letters], dtype=torch.int32, device=device)
-        pdict["chain_mask"] = cm_pass1
+    if locked_pass1_binder_seqs is not None:
+        if len(locked_pass1_binder_seqs) != num_designs:
+            raise ValueError(
+                f"locked_pass1_binder_seqs count ({len(locked_pass1_binder_seqs)}) != num_designs ({num_designs})"
+            )
+        fd1 = featurize(pdict, cutoff_for_score=8.0, use_atom_context=1, number_of_ligand_atoms=base_actx, model_type="ligand_mpnn")
+        pass1_S = fd1["S"].repeat(num_designs, 1).clone()
+        for b_idx, bseq in enumerate(locked_pass1_binder_seqs):
+            if len(bseq) != len(binder_pos):
+                raise ValueError(f"locked Pass-1 sequence length ({len(bseq)}) != binder length ({len(binder_pos)})")
+            for local_i, global_pos in enumerate(binder_pos):
+                pass1_S[b_idx, global_pos] = restype_str_to_int[bseq[local_i]]
+    elif mode == "interface_first":
         fd1 = featurize(pdict, cutoff_for_score=8.0, use_atom_context=1, number_of_ligand_atoms=base_actx, model_type="ligand_mpnn")
         fd1["batch_size"] = num_designs
         fd1["temperature"] = temperature
@@ -137,17 +158,32 @@ def run_interface_first_pipeline(
 
     cm_core = torch.tensor([1 if i in safe_core_set else 0 for i in range(L_tot)], dtype=torch.int32, device=device)
     pdict["chain_mask"] = cm_core
-    fd2 = featurize(pdict, cutoff_for_score=8.0, use_atom_context=1, number_of_ligand_atoms=mini_actx, model_type="ligand_mpnn")
+    fd2 = featurize(
+        pdict,
+        cutoff_for_score=8.0,
+        use_atom_context=1 if pass2_model_type == "ligand_mpnn" else 0,
+        number_of_ligand_atoms=mini_actx,
+        model_type=pass2_model_type,
+    )
 
     bias_core = torch.zeros((1, L_tot, 21), dtype=torch.float32, device=device)
     if ban_core_cys and safe_core_pos:
         bias_core[0, safe_core_pos, alphabet.index("C")] = -1e6
+    if core_ala_bias != 0.0 and safe_core_pos:
+        bias_core[0, safe_core_pos, alphabet.index("A")] = float(core_ala_bias)
 
     h_V_enc, h_E_enc, E_idx = mini_model.encode(fd2)
 
     final_binder_seqs = []
     pass1_binder_seqs = []
-    randn_all = build_interface_first_randn(cm_core.float(), num_orders=num_designs, generator=gen)
+    if locked_randn is not None:
+        randn_all = locked_randn.to(device)
+        if randn_all.ndim != 2 or randn_all.shape[0] < num_designs or randn_all.shape[1] != L_tot:
+            raise ValueError(
+                f"locked_randn shape {tuple(randn_all.shape)} incompatible with (num_designs={num_designs}, L_tot={L_tot})"
+            )
+    else:
+        randn_all = build_interface_first_randn(cm_core.float(), num_orders=num_designs, generator=gen_pass2)
 
     for b_idx in range(num_designs):
         fd_b = {
@@ -266,6 +302,14 @@ def main() -> None:
     parser.add_argument("--core-rsasa-cutoff", type=float, default=None)
     parser.add_argument("--checkpoint-base", type=Path, required=True)
     parser.add_argument("--checkpoint-minimpnn", type=Path, default=REPO_ROOT / "weights" / "minimpnn_v0_2.pt")
+    parser.add_argument("--pass2-model-type", choices=["ligand_mpnn", "protein_mpnn"], default="ligand_mpnn")
+    parser.add_argument("--core-ala-bias", type=float, default=0.0, help="Optional logit bias on Ala in safe core (e.g. -1.2 for Arm 2b)")
+    parser.add_argument("--locked-core-json", type=Path, default=None, help="JSON list of locked safe_core_resnames for paired arms")
+    parser.add_argument("--locked-randn-pt", type=Path, default=None, help="Torch .pt tensor of locked Pass-2 randn orders for paired arms")
+    parser.add_argument("--locked-pass1-json", type=Path, default=None, help="JSON list of locked Pass-1 binder sequences for paired arms")
+    parser.add_argument("--use-outer-floodfill", action="store_true", help="Use 0.50 A 3D bulk-solvent flood-fill + modal Leu occlusion mask")
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu", "mps"], default="auto")
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--interface-cutoff", type=float, default=8.0)
     parser.add_argument("--num-designs", type=int, default=8)
     parser.add_argument("--temperature", type=float, default=0.1)
@@ -273,9 +317,31 @@ def main() -> None:
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args()
 
-    device = torch.device("cpu")
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+
     base_m, base_ctx = load_checkpoint_model("ligand_mpnn", args.checkpoint_base, device)
-    mini_m, mini_ctx = load_checkpoint_model("ligand_mpnn", args.checkpoint_minimpnn, device)
+    mini_m, mini_ctx = load_checkpoint_model(args.pass2_model_type, args.checkpoint_minimpnn, device)
+
+    locked_core = None
+    if args.locked_core_json is not None:
+        if not args.locked_core_json.exists():
+            raise FileNotFoundError(f"--locked-core-json not found: {args.locked_core_json}")
+        locked_core = json.loads(args.locked_core_json.read_text())
+
+    locked_randn = None
+    if args.locked_randn_pt is not None:
+        if not args.locked_randn_pt.exists():
+            raise FileNotFoundError(f"--locked-randn-pt not found: {args.locked_randn_pt}")
+        locked_randn = torch.load(str(args.locked_randn_pt), map_location=device)
+
+    locked_pass1 = None
+    if args.locked_pass1_json is not None:
+        if not args.locked_pass1_json.exists():
+            raise FileNotFoundError(f"--locked-pass1-json not found: {args.locked_pass1_json}")
+        locked_pass1 = json.loads(args.locked_pass1_json.read_text())
 
     res = run_interface_first_pipeline(
         pdb_path=args.pdb,
@@ -291,6 +357,13 @@ def main() -> None:
         num_designs=args.num_designs,
         temperature=args.temperature,
         ban_core_cys=not args.allow_core_cys,
+        seed=args.seed,
+        pass2_model_type=args.pass2_model_type,
+        core_ala_bias=args.core_ala_bias,
+        locked_core_resnames=locked_core,
+        locked_randn=locked_randn,
+        locked_pass1_binder_seqs=locked_pass1,
+        use_outer_floodfill=args.use_outer_floodfill,
     )
     print(json.dumps(res, indent=2))
     if args.out_json:
