@@ -83,19 +83,22 @@ miniMPNN/
 │   ├── minimpnn_interface_first_design.py    # Production 2-pass design & core_retrofit CLI (locked-mask/locked-Pass-1/locked-randn)
 │   ├── bb_breathe_relax.py                   # Rigid-cylinder PyRosetta BB-Breathe pre-opening utility
 │   ├── run_hive_wave1_pilot.py               # Turnkey GPU orchestrator for paired Wave 1 arms (Arms 1, 2, 2b, 8, 9, 10)
+│   ├── prepare_wave1_targets.py              # Wave 1 RCSB target cleaner, hotspot verifier & Kabsch HETATM reattacher
+│   ├── score_wave1_results.py                # Paired Wave 1 core/Boltz-2/FoldX aggregator & Wilcoxon stats
 │   └── 00{a,b,c}_*.py, explore_thresholds_eda.py  # Dataset provenance & baseline MPNN core-bias audit scripts
+├── hive/                                     # Turnkey SLURM array scripts (RFdiffusion -> MiniMPNN -> Boltz-2) & runbook
 ├── tests/
 │   └── test_dpo_and_burial.py                # 8 unit & regression tests (burial, HETATM, B-factor=0, poly-Gly flood-fill, DPO, LoRA)
 ├── data/metadata/                            # Tracked splits_v0_2.json, training_history_v0_2.json, B-factor audit CSV
 ├── benchmarks/
-│   ├── wave1_targets.json                    # Wave 1 commercial target panel (PD-L1, HSA-DIII, SARS-CoV-2 RBD, IL7Ra + 3H/4H bundles)
+│   ├── wave1_targets.json                    # Verified Wave 1 commercial target panel (PD-L1, HSA-DIII, SARS-CoV-2 RBD, IL7Ra + 3H/4H)
 │   └── results/                              # Audited Gate 1A, Gate 1B, Gate 2, ThermoMPNN & RFdiffusion benchmark tables
 ├── docs/
 │   ├── ARCHITECTURE_AND_CONTROLS.md          # Mathematical formulation & anti-shortcut controls
 │   ├── TRAINING_AND_AUDIT_GUIDE.md           # Data manifest, reproduction commands & v0.4 cleanup backlog
 │   ├── REPO_AUDIT_REPORT.md                  # End-to-end code, weight, split & local-GPU training audit report
 │   └── DATASETS.md                           # Public stability & miniprotein dataset reference
-└── weights/                                  # Local `.pt` checkpoints (git-ignored; place `minimpnn_v0_2.pt` here)
+└── weights/                                  # Local `.pt` checkpoints (git-ignored) + tracked `SHA256SUMS.txt`
 ```
 
 ---

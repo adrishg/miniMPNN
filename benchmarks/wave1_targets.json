@@ -1,6 +1,6 @@
 {
   "protocol_version": "v4.1-wave1-commercial-pilot",
-  "description": "Commercial off-the-shelf target panel for fresh poly-Gly RFdiffusion Wave 1 pilot (zero recycled Proteinbase structures, zero ion channels).",
+  "description": "Commercial off-the-shelf target panel for fresh poly-Gly RFdiffusion Wave 1 pilot (zero recycled Proteinbase structures, zero ion channels). Chains, residue ranges, disulfides, HETATMs, and hotspot surface exposures verified against RCSB PDB entries.",
   "monomer_cohort": {
     "three_helix": {
       "n_backbones": 30,
@@ -17,45 +17,59 @@
     {
       "name": "PD-L1",
       "pdb_id": "5O4Y",
-      "chain": "A",
-      "domain_length_aa": 115,
+      "chain": "B",
+      "residue_range": [18, 135],
+      "domain_length_aa": 118,
+      "binder_length_range": [60, 85],
       "category": "PPI",
-      "hotspots": ["A54", "A56", "A115", "A121", "A123"],
+      "hotspots": ["B54", "B56", "B115", "B121", "B123"],
       "keep_hetatm": false,
       "n_backbones": 30,
+      "notes": "In 5O4Y, chain B (res 18-135, 0 gaps) is the human PD-L1 IgV domain; chain A is an 11-aa macrocyclic peptide inhibitor.",
       "commercial_catalog": "ACROBiosystems PD1-H82E5 / Sino Biological 10084-H08H-B (pre-biotinylated AviTag)"
     },
     {
       "name": "HSA_DomainIII",
       "pdb_id": "1E7I",
       "chain": "A",
-      "domain_length_aa": 195,
+      "residue_range": [383, 582],
+      "domain_length_aa": 200,
+      "binder_length_range": [60, 85],
       "category": "HETATM_fatty_acid",
       "hotspots": ["A411", "A414", "A489", "A492"],
       "keep_hetatm": true,
+      "hetatm_max_dist_angstrom": 5.0,
       "n_backbones": 30,
+      "notes": "Cropped to canonical HSA Domain III (res 383-582, preserves all 6 intra-domain disulfides C392-C567 and bound stearic acid ligands STE 1003-1006).",
       "commercial_catalog": "Sigma-Aldrich A3782 (fatty-acid-free) / ACROBiosystems HSA-H82E3 (AviTag)"
     },
     {
       "name": "SARS_CoV2_RBD",
       "pdb_id": "6M0J",
       "chain": "E",
-      "domain_length_aa": 195,
+      "residue_range": [333, 526],
+      "domain_length_aa": 194,
+      "binder_length_range": [60, 85],
       "category": "HETATM_NAG_glycan",
       "hotspots": ["E455", "E486", "E489", "E493", "E501"],
       "keep_hetatm": true,
+      "hetatm_max_dist_angstrom": 5.0,
       "n_backbones": 30,
+      "notes": "SARS-CoV-2 spike RBD chain E (res 333-526, 0 gaps) retaining bound E:NAG601 glycan.",
       "commercial_catalog": "ACROBiosystems SPD-C82E9 / Sino Biological 40592-V49H-B (pre-biotinylated AviTag)"
     },
     {
       "name": "IL7Ra",
       "pdb_id": "3DI3",
       "chain": "B",
-      "domain_length_aa": 195,
+      "residue_range": [17, 209],
+      "domain_length_aa": 193,
+      "binder_length_range": [60, 85],
       "category": "PPI",
       "hotspots": ["B82", "B84", "B190"],
       "keep_hetatm": false,
       "n_backbones": 30,
+      "notes": "Human IL-7Ralpha ectodomain chain B (res 17-209, 0 gaps).",
       "commercial_catalog": "ACROBiosystems IL7-H82F8 (pre-biotinylated AviTag)"
     }
   ]

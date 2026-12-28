@@ -26,3 +26,6 @@ outputs/
 .ipynb_checkpoints/
 .DS_Store
 .pytest_cache/
+.licenses/
+hive/config.env
+logs/
