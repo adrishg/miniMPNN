@@ -21,14 +21,12 @@ All lightweight metadata, zero-leakage splits, training histories, and benchmark
 - **`benchmarks/wave1_targets.json`** — Target manifest for `Hive` Wave 1 3D validation (`scripts/run_hive_wave1_pilot.py` & `scripts/bb_breathe_relax.py`).
 
 ### B. Local Symlinks (`data/raw/` & `data/processed/`, Ignored by Git)
-Pointing to `/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4b62-9dfd-9099e7247515/scratch/`:
-- **Python Virtual Environment (PyTorch, Biopython, SciPy, Pandas, Pytest):**
-  `/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4b62-9dfd-9099e7247515/scratch/venv/bin/python`
+Configure local symlinks (or pass explicit paths via CLI flags) pointing to your local storage directory (`$MINIMPNN_SCRATCH_DIR`):
 - **Upstream `LigandMPNN` Source & Base Weights:**
-  - `LIGANDMPNN_DIR`: `/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4b62-9dfd-9099e7247515/scratch/LigandMPNN`
-  - Base `LigandMPNN`: `.../scratch/weights/ligandmpnn_v_32_010_25.pt` (linked at `data/raw/base_weights/ligandmpnn_v_32_010_25.pt`)
-  - Base `SolubleMPNN`: `.../scratch/weights/solublempnn_v_48_020.pt` (linked at `data/raw/base_weights/solublempnn_v_48_020.pt`)
-  - Base `ProteinMPNN`: `.../scratch/weights/proteinmpnn_v_48_020.pt` (linked at `data/raw/base_weights/proteinmpnn_v_48_020.pt`)
+  - `LIGANDMPNN_DIR`: path to your local clone of `LigandMPNN`
+  - Base `LigandMPNN`: `data/raw/base_weights/ligandmpnn_v_32_010_25.pt`
+  - Base `SolubleMPNN`: `data/raw/base_weights/solublempnn_v_48_020.pt`
+  - Base `ProteinMPNN`: `data/raw/base_weights/proteinmpnn_v_48_020.pt`
 - **Raw Experimental Datasets & 3D Coordinates (`data/raw/`):**
   - `Tsuboyama2023_Dataset1_20230416.csv` (`1.28 GB`) & `Tsuboyama2023_Dataset2_Dataset3_20230416.csv` (`698 MB`)
   - `pdbs/` (Tsuboyama AlphaFold/PDB/Rosetta monomer structures)
@@ -44,9 +42,9 @@ Pointing to `/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4
 
 Set environment variables once:
 ```bash
-export PY=/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4b62-9dfd-9099e7247515/scratch/venv/bin/python
-export LIGANDMPNN_DIR=/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4b62-9dfd-9099e7247515/scratch/LigandMPNN
-cd /Users/ahernandezgonzalez/Repositories/miniMPNN
+export PY=/path/to/your/venv/bin/python
+export LIGANDMPNN_DIR=/path/to/LigandMPNN
+cd /path/to/miniMPNN
 ```
 
 1. **Run Unit Test Suite (`tests/test_dpo_and_burial.py`):**

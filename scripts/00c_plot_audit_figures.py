@@ -4,14 +4,15 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-SCRATCH = Path("/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4b62-9dfd-9099e7247515/scratch")
-OUT_DIR = SCRATCH / "out"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = Path(os.environ.get("MINIMPNN_OUT_DIR", str(REPO_ROOT / "outputs" / "audit")))
 
 plt.rcParams.update({
     "font.size": 10,

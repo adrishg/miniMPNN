@@ -13,6 +13,7 @@ and compares:
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -21,15 +22,20 @@ import pandas as pd
 from scipy import stats
 import torch
 
-SCRATCH = Path("/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4b62-9dfd-9099e7247515/scratch")
-sys.path.insert(0, str(SCRATCH / "LigandMPNN"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LIGANDMPNN_DIR = os.environ.get("LIGANDMPNN_DIR", "")
+if LIGANDMPNN_DIR and Path(LIGANDMPNN_DIR).exists():
+    sys.path.insert(0, LIGANDMPNN_DIR)
+elif (REPO_ROOT / "LigandMPNN").exists():
+    sys.path.insert(0, str(REPO_ROOT / "LigandMPNN"))
 
 from data_utils import alphabet, featurize, parse_PDB, restype_int_to_str  # noqa: E402
 from model_utils import ProteinMPNN  # noqa: E402
 
-PDB_DIR = SCRATCH / "data" / "pdbs" / "AlphaFold_model_PDBs"
-OUT_DIR = SCRATCH / "out"
-WEIGHTS_DIR = SCRATCH / "weights"
+SCRATCH = Path(os.environ.get("MINIMPNN_SCRATCH_DIR", str(REPO_ROOT / "data")))
+PDB_DIR = SCRATCH / "raw" / "tsuboyama_pdbs"
+OUT_DIR = Path(os.environ.get("MINIMPNN_OUT_DIR", str(REPO_ROOT / "outputs" / "audit")))
+WEIGHTS_DIR = SCRATCH / "raw" / "base_weights"
 
 # Zamyatnin (1972) amino acid side-chain / residue volumes in A^3
 AA_VOLUME = {

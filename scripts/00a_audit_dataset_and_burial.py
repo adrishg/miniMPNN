@@ -34,10 +34,11 @@ AA3_TO_1 = {
 }
 HYDROPHOBIC_BULKY = set("LIVFMWY")
 
-SCRATCH = Path("/Users/ahernandezgonzalez/.gemini/antigravity/brain/9191cf31-ec2d-4b62-9dfd-9099e7247515/scratch")
-CSV_PATH = SCRATCH / "data" / "Tsuboyama2023_Dataset2_Dataset3_20230416.csv"
-PDB_DIR = SCRATCH / "data" / "pdbs" / "AlphaFold_model_PDBs"
-OUT_DIR = SCRATCH / "out"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRATCH = Path(os.environ.get("MINIMPNN_SCRATCH_DIR", str(REPO_ROOT / "data")))
+CSV_PATH = SCRATCH / "raw" / "Tsuboyama2023_Dataset2_Dataset3_20230416.csv"
+PDB_DIR = SCRATCH / "raw" / "tsuboyama_pdbs"
+OUT_DIR = Path(os.environ.get("MINIMPNN_OUT_DIR", str(REPO_ROOT / "outputs" / "audit")))
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 

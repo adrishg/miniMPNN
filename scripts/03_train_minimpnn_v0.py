@@ -99,7 +99,8 @@ def evaluate_val_pairs_and_sterics(
     ref_eval_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
 ) -> dict[str, float]:
     policy_model.eval()
-    gen = torch.Generator(device=torch.device("cpu")).manual_seed(12345)
+    device = next(policy_model.parameters()).device
+    gen = torch.Generator(device=device).manual_seed(12345)
 
     losses, accs_pol, accs_ref, kl_cores, b1_accs, b2_accs = [], [], [], [], [], []
     ddgs, pol_diffs, ref_diffs = [], [], []
@@ -155,7 +156,7 @@ def evaluate_val_pairs_and_sterics(
         ref_diffs.append(rw_s - rl_s)
 
     vol_ratios, overstuffed = [], []
-    gen_s = torch.Generator(device=torch.device("cpu")).manual_seed(777)
+    gen_s = torch.Generator(device=device).manual_seed(777)
     for pdb_f, c_idx, wt_seq in val_scaffs:
         fdict_base, c_mask, _ = bb_cache.get(pdb_f, c_idx)
         fd_s = dict(fdict_base)
@@ -163,7 +164,7 @@ def evaluate_val_pairs_and_sterics(
         fd_s["chain_mask"] = c_mask
         fd_s["batch_size"] = 4
         fd_s["temperature"] = 0.1
-        fd_s["bias"] = torch.zeros((1, L, 21), dtype=torch.float32)
+        fd_s["bias"] = torch.zeros((1, L, 21), dtype=torch.float32, device=device)
         fd_s["symmetry_residues"] = [[]]
         fd_s["symmetry_weights"] = [[]]
         fd_s["randn"] = build_interface_first_randn(c_mask, num_orders=4, generator=gen_s)
@@ -204,11 +205,22 @@ def main() -> None:
     parser.add_argument("--beta", type=float, default=0.55)
     parser.add_argument("--core-kl-weight", type=float, default=0.14)
     parser.add_argument("--lora-scale", type=float, default=1.0)
+    parser.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="cpu")
     args = parser.parse_args()
 
     t0 = time.time()
-    device = torch.device("cpu")
-    torch.set_num_threads(2)
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+    else:
+        device = torch.device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(2)
+    print(f"Training device: {device}", flush=True)
     train_pairs = load_jsonl(args.train_jsonl)
     val_pairs = load_jsonl(args.val_jsonl)
 

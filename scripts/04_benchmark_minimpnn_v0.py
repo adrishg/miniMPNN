@@ -87,10 +87,19 @@ def main() -> None:
     parser.add_argument("--checkpoint-soluble", type=Path, required=True)
     parser.add_argument("--checkpoint-minimpnn", type=Path, default=REPO_ROOT / "weights" / "minimpnn_v0_2.pt")
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="cpu")
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    device = torch.device("cpu")
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+    else:
+        device = torch.device(args.device)
     base_model, lig_ctx = load_checkpoint_model("ligand_mpnn", args.checkpoint_base, device)
     sol_model, sol_ctx = load_checkpoint_model("soluble_mpnn", args.checkpoint_soluble, device)
     mini_model, mini_ctx = load_checkpoint_model("ligand_mpnn", args.checkpoint_minimpnn, device)
