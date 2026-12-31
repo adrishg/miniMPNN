@@ -3,15 +3,15 @@
 
 Capabilities:
   1. `prepare` mode (default): Loads raw RCSB PDB/PDB.GZ structures from `--raw-dir`, extracts
-     the specified target chain and residue range, removes water and alternate conformations
-     (keeping altloc ' ' or 'A'), optionally retains non-water HETATM ligands/glycans within
-     `hetatm_max_dist_angstrom` of the cropped target domain, verifies 100% of hotspots exist
-     with complete backbone atoms (N, CA, C, O) and computes Shrake-Rupley SASA, and writes
-     cleaned PDBs plus `targets_prepared_manifest.json` with ready-to-use RFdiffusion contigs.
-  2. `--reattach-hetatm` mode: Because RFdiffusion1 strips HETATM records when writing diffused
-     binder complexes, Kabsch-superposes the clean target CA trace onto a diffused complex PDB
-     and appends the transformed target HETATM ligands/glycans in the exact diffused frame so
-     Pass-1 LigandMPNN and Pass-2 MiniMPNN preserve `< 8.0 A` ligand-pocket protection.
+     the specified target chain and residue range, strips water/hydrogens, resolves alternate
+     conformations cleanly (resetting `altloc=' '` and `occupancy=1.00`), retains non-water
+     `HETATM` ligands/glycans within `hetatm_max_dist_angstrom` of the cropped target domain,
+     verifies 100% of hotspots exist with complete backbone atoms (N, CA, C, O) and computes
+     Shrake-Rupley SASA, and writes cleaned PDBs plus `targets_prepared_manifest.json`.
+  2. `--reattach-hetatm` mode: Idempotently Kabsch-superposes the clean target CA trace onto a
+     diffused RFdiffusion complex PDB (auto-detecting the target chain across pre- and post-PR #348
+     RFdiffusion chain-ID conventions!), strips any prior HETATM lines, renumbers atom serials
+     cleanly after `TER`, writes atomically, and reports minimum binder-to-HETATM clash distance.
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +28,14 @@ from Bio.PDB import PDBIO, PDBParser, Select
 from Bio.PDB.SASA import ShrakeRupley
 
 WATER_RESNAMES = {"HOH", "WAT", "DOD", "H2O", "SOL"}
+
+
+def _is_hydrogen(atom) -> bool:
+    elem = (getattr(atom, "element", None) or "").strip().upper()
+    if elem:
+        return elem in ("H", "D")
+    name = atom.get_name().strip().upper()
+    return bool(name) and (name[0] in ("H", "D") or (len(name) >= 2 and name[0].isdigit() and name[1] in ("H", "D")))
 
 
 def _load_structure(path: Path, name: str):
@@ -75,11 +85,31 @@ class _TargetCropSelect(Select):
         return 1 if (cid, residue.id) in self.kept_het_keys else 0
 
     def accept_atom(self, atom) -> int:
-        elem = (atom.element or "").strip().upper()
-        if elem in ("H", "D"):
+        if _is_hydrogen(atom):
             return 0
-        alt = atom.get_altloc()
-        return 1 if alt in (" ", "A", "1") else 0
+        return 1
+
+
+def _normalize_altlocs_and_occupancy(model) -> None:
+    """Collapse disordered atoms to a single non-disordered Atom (preferring altloc ' '/'A') with altloc=' ', occ=1.0."""
+    for ch in model.get_chains():
+        for res in ch.get_residues():
+            for idx, atom in enumerate(list(res.child_list)):
+                if atom.is_disordered():
+                    alts = list(atom.disordered_get_list())
+                    alts.sort(key=lambda a: (a.get_altloc() in (" ", "A", "1"), float(a.get_occupancy() or 0.0)), reverse=True)
+                    chosen = alts[0]
+                    chosen.disordered_flag = 0
+                    chosen.set_altloc(" ")
+                    chosen.set_occupancy(1.0)
+                    chosen.parent = res
+                    res.child_list[idx] = chosen
+                    res.child_dict[atom.id] = chosen
+                else:
+                    if atom.get_altloc() != " ":
+                        atom.set_altloc(" ")
+                    if atom.get_occupancy() is None or float(atom.get_occupancy()) < 1.0:
+                        atom.set_occupancy(1.0)
 
 
 def prepare_targets(targets_json: Path, raw_dir: Path, out_dir: Path) -> dict[str, object]:
@@ -101,6 +131,8 @@ def prepare_targets(targets_json: Path, raw_dir: Path, out_dir: Path) -> dict[st
         if chain_id not in model:
             raise ValueError(f"{name} ({pdb_id}): chain '{chain_id}' not found in {raw_path.name}")
 
+        _normalize_altlocs_and_occupancy(model)
+
         tch = model[chain_id]
         cropped_res = [
             r for r in tch.get_residues() if r.id[0] == " " and res_start <= r.id[1] <= res_end
@@ -113,31 +145,18 @@ def prepare_targets(targets_json: Path, raw_dir: Path, out_dir: Path) -> dict[st
         if gaps:
             raise ValueError(f"{name} ({pdb_id}): unexpected chain breaks in {chain_id}:{res_start}-{res_end}: {gaps}")
 
-        # Identify non-water HETATMs contacting the cropped target domain if keep_hetatm=True
         kept_het_keys: set[tuple[str, tuple]] = set()
         kept_het_summary = []
         if keep_hetatm:
             prot_pts = np.array(
-                [
-                    a.coord
-                    for r in cropped_res
-                    for a in r.get_atoms()
-                    if (a.element or "").strip().upper() not in ("H", "D") and a.get_altloc() in (" ", "A", "1")
-                ],
+                [a.coord for r in cropped_res for a in r.get_atoms() if not _is_hydrogen(a)],
                 dtype=np.float64,
             )
             for ch in model.get_chains():
                 for r in ch.get_residues():
                     if r.id[0] == " " or r.resname.strip().upper() in WATER_RESNAMES:
                         continue
-                    lpts = np.array(
-                        [
-                            a.coord
-                            for a in r.get_atoms()
-                            if (a.element or "").strip().upper() not in ("H", "D") and a.get_altloc() in (" ", "A", "1")
-                        ],
-                        dtype=np.float64,
-                    )
+                    lpts = np.array([a.coord for a in r.get_atoms() if not _is_hydrogen(a)], dtype=np.float64)
                     if len(lpts) == 0:
                         continue
                     dmin = float(np.linalg.norm(lpts[:, None, :] - prot_pts[None, :, :], axis=-1).min())
@@ -158,7 +177,7 @@ def prepare_targets(targets_json: Path, raw_dir: Path, out_dir: Path) -> dict[st
         io.set_structure(struct)
         io.save(str(clean_pdb), _TargetCropSelect(chain_id, res_start, res_end, kept_het_keys))
 
-        # Reload clean PDB and independently verify all hotspots, backbone completeness, and SASA
+        # Reload clean PDB and verify hotspots, backbone completeness, and SASA
         clean_struct = _load_structure(clean_pdb, name)
         clean_model = next(clean_struct.get_models())
         clean_ch = clean_model[chain_id]
@@ -211,7 +230,7 @@ def prepare_targets(targets_json: Path, raw_dir: Path, out_dir: Path) -> dict[st
 
 
 def _kabsch(P: np.ndarray, Q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return rotation R and translation t minimizing ||(P @ R.T + t) - Q||_F."""
+    """Return proper rotation R (det=+1) and translation t minimizing ||(P @ R.T + t) - Q||_F."""
     p_c, q_c = P.mean(axis=0), Q.mean(axis=0)
     H = (P - p_c).T @ (Q - q_c)
     U, _, Vt = np.linalg.svd(H)
@@ -221,14 +240,49 @@ def _kabsch(P: np.ndarray, Q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return R, q_c - p_c @ R.T
 
 
+def detect_diffused_chains(diffused_pdb: Path, expected_target_len: int | None = None) -> tuple[str, str | None]:
+    """Auto-detect `(binder_chain, target_chain)` in a diffused RFdiffusion PDB across pre- and post-PR #348 naming."""
+    struct = _load_structure(diffused_pdb, diffused_pdb.stem)
+    model = next(struct.get_models())
+    chain_info = []
+    for ch in model.get_chains():
+        prot = [r for r in ch.get_residues() if r.id[0] == " " and r.has_id("CA")]
+        if not prot:
+            continue
+        frac_ga = sum(1 for r in prot if r.resname.strip() in ("GLY", "ALA")) / float(len(prot))
+        chain_info.append((ch.id, len(prot), frac_ga))
+
+    if len(chain_info) == 1:
+        return chain_info[0][0], None
+
+    # Prefer chain matching expected_target_len (and lower Gly/Ala fraction) as target
+    target_c = None
+    if expected_target_len is not None:
+        matches = [c for c in chain_info if c[1] == expected_target_len]
+        if matches:
+            matches.sort(key=lambda x: x[2])
+            target_c = matches[0][0]
+    if target_c is None:
+        # Target has native sequence (low Gly/Ala fraction); diffused binder is poly-Gly (~1.0)
+        chain_info_sorted = sorted(chain_info, key=lambda x: x[2])
+        target_c = chain_info_sorted[0][0]
+
+    binder_candidates = [c for c in chain_info if c[0] != target_c]
+    binder_candidates.sort(key=lambda x: x[2], reverse=True)
+    binder_c = binder_candidates[0][0]
+    return binder_c, target_c
+
+
 def reattach_target_hetatm(
     diffused_pdb: Path,
     clean_target_pdb: Path,
     out_pdb: Path,
-    diffused_target_chain: str = "B",
+    diffused_target_chain: str = "auto",
     clean_target_chain: str | None = None,
 ) -> dict[str, object]:
-    """Kabsch-align clean target CA onto diffused target chain and append transformed HETATM lines."""
+    """Idempotently Kabsch-align clean target CA onto diffused target chain, append transformed
+    HETATM lines with fresh sequential atom serials, and report binder-to-HETATM clash distance.
+    """
     src_struct = _load_structure(clean_target_pdb, "src")
     dst_struct = _load_structure(diffused_pdb, "dst")
     src_model = next(src_struct.get_models())
@@ -242,6 +296,15 @@ def reattach_target_hetatm(
         [r["CA"].coord for r in src_model[clean_target_chain].get_residues() if r.id[0] == " " and r.has_id("CA")],
         dtype=np.float64,
     )
+
+    if diffused_target_chain == "auto":
+        binder_chain, detected_target = detect_diffused_chains(diffused_pdb, expected_target_len=len(src_ca))
+        if detected_target is None:
+            raise ValueError(f"Could not detect a target chain in {diffused_pdb.name}")
+        diffused_target_chain = detected_target
+    else:
+        binder_chain = next((ch.id for ch in dst_model.get_chains() if ch.id != diffused_target_chain), None)
+
     dst_ca = np.array(
         [r["CA"].coord for r in dst_model[diffused_target_chain].get_residues() if r.id[0] == " " and r.has_id("CA")],
         dtype=np.float64,
@@ -256,7 +319,24 @@ def reattach_target_hetatm(
     if rmsd > 1.5:
         raise ValueError(f"Target CA alignment RMSD too high ({rmsd:.2f} A > 1.5 A); verify diffused target chain ID!")
 
+    # Strip existing HETATM/END lines for full idempotency on repeated runs, and compute next atom serial
+    base_lines = []
+    max_serial = 0
+    for ln in diffused_pdb.read_text().splitlines():
+        if ln.startswith(("HETATM", "END")) and not ln.startswith("ENDMDL"):
+            continue
+        if ln.startswith("ATOM  "):
+            try:
+                max_serial = max(max_serial, int(ln[6:11]))
+            except ValueError:
+                pass
+        base_lines.append(ln)
+    if base_lines and not base_lines[-1].startswith("TER"):
+        base_lines.append("TER")
+
     het_lines = []
+    het_xyz_new = []
+    serial = max_serial
     for line in clean_target_pdb.read_text().splitlines():
         if not line.startswith("HETATM"):
             continue
@@ -265,14 +345,46 @@ def reattach_target_hetatm(
             continue
         xyz = np.array([float(line[30:38]), float(line[38:46]), float(line[46:54])], dtype=np.float64)
         xyz_new = xyz @ R.T + t
-        # Place reattached HETATM on diffused_target_chain so chain bookkeeping stays consistent
-        new_line = f"{line[:21]}{diffused_target_chain}{line[22:30]}{xyz_new[0]:8.3f}{xyz_new[1]:8.3f}{xyz_new[2]:8.3f}{line[54:]}"
+        het_xyz_new.append(xyz_new)
+        serial += 1
+        # Reset altloc to ' ' and assign fresh sequential atom serial
+        new_line = (
+            f"HETATM{serial:5d}{line[11:16]} {line[17:21]}{diffused_target_chain}"
+            f"{line[22:30]}{xyz_new[0]:8.3f}{xyz_new[1]:8.3f}{xyz_new[2]:8.3f}{line[54:]}"
+        )
         het_lines.append(new_line)
 
-    base_lines = [ln for ln in diffused_pdb.read_text().splitlines() if not ln.startswith("END")]
+    # Check minimum binder heavy-atom distance to reattached HETATM ligands (flags binder-pocket clashes)
+    min_binder_het_dist = None
+    if binder_chain is not None and binder_chain in dst_model and het_xyz_new:
+        b_pts = np.array(
+            [a.coord for r in dst_model[binder_chain].get_residues() if r.id[0] == " " for a in r.get_atoms() if not _is_hydrogen(a)],
+            dtype=np.float64,
+        )
+        h_pts = np.asarray(het_xyz_new, dtype=np.float64)
+        if len(b_pts) > 0:
+            min_binder_het_dist = round(float(np.linalg.norm(b_pts[:, None, :] - h_pts[None, :, :], axis=-1).min()), 3)
+
+    # Atomic write via temporary file in destination directory
     out_pdb.parent.mkdir(parents=True, exist_ok=True)
-    out_pdb.write_text("\n".join(base_lines + het_lines + ["END"]) + "\n")
-    return {"out_pdb": str(out_pdb), "target_ca_rmsd_A": round(rmsd, 4), "n_hetatm_atoms": len(het_lines)}
+    fd, tmp_name = tempfile.mkstemp(prefix=".reattach_", suffix=".pdb", dir=str(out_pdb.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(base_lines + het_lines + ["END"]) + "\n")
+        os.replace(tmp_name, str(out_pdb))
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+    return {
+        "out_pdb": str(out_pdb),
+        "binder_chain": binder_chain,
+        "target_chain": diffused_target_chain,
+        "target_ca_rmsd_A": round(rmsd, 4),
+        "n_hetatm_atoms": len(het_lines),
+        "min_binder_to_hetatm_A": min_binder_het_dist,
+        "has_severe_hetatm_clash": bool(min_binder_het_dist is not None and min_binder_het_dist < 2.2),
+    }
 
 
 def main() -> None:
@@ -284,7 +396,7 @@ def main() -> None:
     parser.add_argument("--diffused-pdb", type=Path, default=None)
     parser.add_argument("--clean-target-pdb", type=Path, default=None)
     parser.add_argument("--out-pdb", type=Path, default=None)
-    parser.add_argument("--diffused-target-chain", type=str, default="B")
+    parser.add_argument("--diffused-target-chain", type=str, default="auto")
     args = parser.parse_args()
 
     if args.reattach_hetatm:
