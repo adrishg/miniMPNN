@@ -1,0 +1,1 @@
+e20cb276e728b3245a304698296a6d73eb009539208d4ff9aad2d7191fca6fff  weights/minimpnn_v0_3.pt

@@ -133,7 +133,7 @@ def main() -> None:
     # Build lookup of core positions (rSASA < 0.10) and WT residue per scaffold from Bio.PDB / singles
     from Bio.PDB import PDBParser
     from Bio.PDB.SASA import ShrakeRupley
-    from audit_step3_dataset_and_burial import AA3_TO_1, MAX_SASA
+    from minimpnn.burial import AA3_TO_1, MAX_SASA
 
     parser = PDBParser(QUIET=True)
     sr = ShrakeRupley()
@@ -165,7 +165,7 @@ def main() -> None:
 
     # Filter to scaffolds that have a folded WT (dG_ML >= 2.0 kcal/mol) and >= 4 core residues
     csv_wt = pd.read_csv(
-        SCRATCH / "data" / "Tsuboyama2023_Dataset2_Dataset3_20230416.csv",
+        SCRATCH / "raw" / "Tsuboyama2023_Dataset2_Dataset3_20230416.csv",
         usecols=["WT_name", "mut_type", "dG_ML"],
         low_memory=False,
     )

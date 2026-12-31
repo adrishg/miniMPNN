@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Step 4 (v0.2): Reviewer-Proof 3-Gate Benchmark of Self-Calibrated `minimpnn_v0_2.pt` (`lora_scale = 1.0`):
+"""Step 4 (v0.2): Reviewer-Proof Gate 1A & Gate 1B Benchmark of Self-Calibrated `minimpnn_v0_2.pt` (`lora_scale = 1.0`):
   - Gate 1A: Unbiased (`hard_mine=False`) Held-Out Test DPO Pairs
-  - Gate 1B: Strictly Paired Non-NaN (`0.0` imputed on WT-identical cores) Full-Core T=0.1 Repacking + Local 8-A Clash Audit
-  - Gate 2:  Standalone Multi-Family Deduplicated `FireProtDB 2.0` Direct Thermal dTm (°C) at Strict `rSASA < 0.10`
+  - Gate 1B: Strictly Paired Full-Core T=0.1 Repacking + Local 8-A Clash Audit
+(For Gate 2 `FireProtDB 2.0` thermal dTm evaluation, see `scripts/04b_benchmark_fireprotdb_gate2.py`.)
 """
 
 from __future__ import annotations
@@ -16,8 +16,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from Bio.Align import PairwiseAligner
-from scipy import stats
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -29,8 +27,14 @@ elif (REPO_ROOT / "LigandMPNN").exists():
     sys.path.insert(0, str(REPO_ROOT / "LigandMPNN"))
 
 from data_utils import alphabet, featurize, parse_PDB, restype_int_to_str, restype_str_to_int  # noqa: E402
-from minimpnn import build_interface_first_randn, compute_cb_coordinates, compute_monomer_rsasa_core, decode_with_shared_encoder  # noqa: E402
-from scripts.minimpnn_interface_first_design import load_checkpoint_model  # noqa: E402
+from minimpnn import (  # noqa: E402
+    build_interface_first_randn,
+    compute_cb_coordinates,
+    compute_monomer_rsasa_core,
+    decode_with_shared_encoder,
+    load_checkpoint_model,
+    resolve_device,
+)
 
 AA_VOL = {
     "G": 60.1, "A": 88.6, "S": 89.0, "C": 108.5, "D": 111.1, "P": 112.7, "N": 114.1,
@@ -62,7 +66,9 @@ def sample_core_only_interface_first(
         bias[0, core_indices, alphabet.index("A")] = ala_core_bias
     fdict["bias"] = bias
     fdict["symmetry_residues"], fdict["symmetry_weights"] = [[]], [[]]
-    fdict["randn"] = build_interface_first_randn(c_mask_1d.float(), num_orders=batch_size, generator=torch.Generator(device=device).manual_seed(seed))
+    fdict["randn"] = build_interface_first_randn(
+        c_mask_1d.float().cpu(), num_orders=batch_size, generator=torch.Generator(device="cpu").manual_seed(seed)
+    ).to(device)
     return ["".join(restype_int_to_str[int(x)] for x in row) for row in model.sample(fdict)["S"].cpu().numpy()]
 
 
@@ -81,8 +87,6 @@ def main() -> None:
     parser.add_argument("--splits-json", type=Path, required=True)
     parser.add_argument("--ddg-lookup-csv", type=Path, required=True)
     parser.add_argument("--pdb-dir", type=Path, required=True)
-    parser.add_argument("--fireprot-pdb-dir", type=Path, default=None)
-    parser.add_argument("--fireprotdb-parquet", type=Path, required=True)
     parser.add_argument("--checkpoint-base", type=Path, required=True)
     parser.add_argument("--checkpoint-soluble", type=Path, required=True)
     parser.add_argument("--checkpoint-minimpnn", type=Path, default=REPO_ROOT / "weights" / "minimpnn_v0_2.pt")
@@ -91,22 +95,14 @@ def main() -> None:
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.device == "auto":
-        if torch.cuda.is_available():
-            device = torch.device("cuda")
-        elif torch.backends.mps.is_available():
-            device = torch.device("mps")
-        else:
-            device = torch.device("cpu")
-    else:
-        device = torch.device(args.device)
+    device = resolve_device(args.device)
     base_model, lig_ctx = load_checkpoint_model("ligand_mpnn", args.checkpoint_base, device)
     sol_model, sol_ctx = load_checkpoint_model("soluble_mpnn", args.checkpoint_soluble, device)
     mini_model, mini_ctx = load_checkpoint_model("ligand_mpnn", args.checkpoint_minimpnn, device)
 
     with args.test_jsonl.open() as f:
         test_pairs = [json.loads(line) for line in f if line.strip()]
-    gen = torch.Generator(device=device).manual_seed(999)
+    gen = torch.Generator(device="cpu").manual_seed(999)
 
     enc_cache_lig, enc_cache_sol, enc_cache_mini, fdict_cache, pair_eval_rows = {}, {}, {}, {}, []
     for rec in test_pairs:
@@ -124,7 +120,7 @@ def main() -> None:
         fd_lig, fd_sol = fdict_cache[pdb_f]
         L = fd_lig["mask"].shape[1]
         c_mask = torch.zeros((1, L), dtype=torch.float32, device=device); c_mask[0, rec["core_indices"]] = 1.0
-        randn = build_interface_first_randn(c_mask, num_orders=4, generator=gen)
+        randn = build_interface_first_randn(c_mask.cpu(), num_orders=4, generator=gen).to(device)
         randn_both = torch.cat([randn, randn], dim=0)
         S_w, S_l = seq_to_tensor(rec["win_seq"], device), seq_to_tensor(rec["lose_seq"], device)
         S_both, cm = torch.cat([S_w, S_l], dim=0).repeat_interleave(4, dim=0), c_mask.expand(4, -1)

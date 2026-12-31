@@ -24,7 +24,7 @@ def classify_origin(pdb_or_wt: str) -> str:
     s = str(pdb_or_wt).replace("|", ":")
     if any(s.startswith(p) for p in ("HHH_", "HEEH_", "EEHEE_", "EHEE_")):
         return "Rosetta_2017_Rocklin (0% MPNN)"
-    if any(s.startswith(p) for p in ("EA:", "GG:", "XX:", "OB:", "TrROS")):
+    if any(s.startswith(p) for p in ("EA:", "GG:", "XX:", "OB:", "TrROS")) or "TrROS" in s:
         return "TrRosetta_2020 (0% MPNN)"
     if s.startswith("v2_"):
         return "Rosetta_Redesign_v2 (0% MPNN)"

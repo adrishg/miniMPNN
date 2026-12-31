@@ -6,6 +6,13 @@ import torch
 import torch.nn.functional as F
 
 
+def _cat_neighbors_nodes(h_nodes: torch.Tensor, h_neighbors: torch.Tensor, E_idx: torch.Tensor) -> torch.Tensor:
+    """Standalone equivalent of LigandMPNN's `cat_neighbors_nodes` (gather node embeddings along E_idx and cat)."""
+    idx_flat = E_idx.reshape(E_idx.shape[0], -1).unsqueeze(-1).expand(-1, -1, h_nodes.shape[-1])
+    gathered = torch.gather(h_nodes, 1, idx_flat).reshape(E_idx.shape[0], E_idx.shape[1], E_idx.shape[2], h_nodes.shape[-1])
+    return torch.cat([h_neighbors, gathered], dim=-1)
+
+
 def build_interface_first_randn(
     core_mask: torch.Tensor,
     num_orders: int = 4,
@@ -13,9 +20,13 @@ def build_interface_first_randn(
 ) -> torch.Tensor:
     """Construct `(num_orders, L)` decoding keys guaranteeing `~core_mask` decodes strictly before `core_mask`."""
     if core_mask.ndim == 2:
+        if core_mask.shape[0] != 1:
+            raise ValueError(f"build_interface_first_randn expects 1D or (1, L) core_mask, got {tuple(core_mask.shape)}")
         core_mask_1d = core_mask[0].bool()
-    else:
+    elif core_mask.ndim == 1:
         core_mask_1d = core_mask.bool()
+    else:
+        raise ValueError(f"Unsupported core_mask ndim={core_mask.ndim}")
     seq_len = core_mask_1d.shape[0]
     device = core_mask_1d.device
 
@@ -37,8 +48,6 @@ def decode_with_shared_encoder(
     use_20aa_vocab: bool = True,
 ) -> torch.Tensor:
     """Run MPNN's autoregressive Decoder across `M = randn.shape[0]` orders sharing `(h_V_enc, h_E_enc, E_idx)`."""
-    from model_utils import cat_neighbors_nodes
-
     m_orders, seq_len = randn.shape
     device = S_true.device
 
@@ -61,14 +70,14 @@ def decode_with_shared_encoder(
     h_E = h_E_enc.expand(m_orders, -1, -1, -1)
 
     h_S = model.W_s(S_m)
-    h_ES = cat_neighbors_nodes(h_S, h_E, E_idx_m)
+    h_ES = _cat_neighbors_nodes(h_S, h_E, E_idx_m)
 
-    h_EX_enc = cat_neighbors_nodes(torch.zeros_like(h_S), h_E, E_idx_m)
-    h_EXV_enc = cat_neighbors_nodes(h_V, h_EX_enc, E_idx_m)
+    h_EX_enc = _cat_neighbors_nodes(torch.zeros_like(h_S), h_E, E_idx_m)
+    h_EXV_enc = _cat_neighbors_nodes(h_V, h_EX_enc, E_idx_m)
     h_EXV_enc_fw = mask_fw * h_EXV_enc
 
     for layer in model.decoder_layers:
-        h_ESV = cat_neighbors_nodes(h_V, h_ES, E_idx_m)
+        h_ESV = _cat_neighbors_nodes(h_V, h_ES, E_idx_m)
         h_ESV = mask_bw * h_ESV + h_EXV_enc_fw
         h_V = layer(h_V, h_ESV, mask_m)
 
@@ -101,19 +110,23 @@ def exact_conditional_core_dpo_loss(
     r_l20 = (F.log_softmax(ref_lose_log_probs[:, :, :20], dim=-1) if ref_lose_log_probs.shape[-1] > 20 else ref_lose_log_probs).detach()
 
     m_batch, seq_len, _ = p_w20.shape
-    win_s = win_seq.clamp(max=19).expand(m_batch, seq_len)
-    lose_s = lose_seq.clamp(max=19).expand(m_batch, seq_len)
-    c_mask = core_mask.float().expand(m_batch, seq_len)
+    win_raw = win_seq.expand(m_batch, seq_len)
+    lose_raw = lose_seq.expand(m_batch, seq_len)
+    # Exclude unknown token index >= 20 ('X') from core scoring so 'X' never maps to index 19 ('Y')
+    c_mask = core_mask.float().expand(m_batch, seq_len) * (win_raw < 20).float() * (lose_raw < 20).float()
+    win_s = win_raw.clamp(min=0, max=19)
+    lose_s = lose_raw.clamp(min=0, max=19)
 
     pi_win_m = (torch.gather(p_w20, -1, win_s.unsqueeze(-1)).squeeze(-1) * c_mask).sum(dim=-1)
     pi_lose_m = (torch.gather(p_l20, -1, lose_s.unsqueeze(-1)).squeeze(-1) * c_mask).sum(dim=-1)
     ref_win_m = (torch.gather(r_w20, -1, win_s.unsqueeze(-1)).squeeze(-1) * c_mask).sum(dim=-1)
     ref_lose_m = (torch.gather(r_l20, -1, lose_s.unsqueeze(-1)).squeeze(-1) * c_mask).sum(dim=-1)
 
-    scale = 1.0
     if hamming_power != 0.0:
-        n_diffs = ((win_s[0] != lose_s[0]) & (c_mask[0] > 0.5)).float().sum().clamp(min=1.0)
-        scale = float(1.0 / (n_diffs.item() ** hamming_power))
+        n_diffs = ((win_s != lose_s) & (c_mask > 0.5)).float().sum(dim=-1).clamp(min=1.0)
+        scale = n_diffs.pow(-float(hamming_power))
+    else:
+        scale = 1.0
 
     logits_m = beta * scale * ((pi_win_m - ref_win_m) - (pi_lose_m - ref_lose_m))
     dpo = -F.logsigmoid(logits_m).mean()
@@ -122,16 +135,16 @@ def exact_conditional_core_dpo_loss(
     c_denom = c_mask.sum(dim=-1).clamp(min=1.0)
     kl_core = torch.tensor(0.0, device=p_w20.device)
     if core_kl_weight > 0.0:
-        kl_cw = ((r_w20.exp() * (r_w20 - p_w20)).sum(dim=-1) * c_mask).sum(dim=-1) / c_denom
-        kl_cl = ((r_l20.exp() * (r_l20 - p_l20)).sum(dim=-1) * c_mask).sum(dim=-1) / c_denom
+        kl_cw = (F.kl_div(p_w20, r_w20, log_target=True, reduction="none").sum(dim=-1) * c_mask).sum(dim=-1) / c_denom
+        kl_cl = (F.kl_div(p_l20, r_l20, log_target=True, reduction="none").sum(dim=-1) * c_mask).sum(dim=-1) / c_denom
         kl_core = 0.5 * (kl_cw.mean() + kl_cl.mean())
 
     kl_surf = torch.tensor(0.0, device=p_w20.device)
     if noncore_mask is not None and surface_kl_weight > 0.0:
         nc_mask = noncore_mask.float().expand(m_batch, seq_len)
         nc_denom = nc_mask.sum(dim=-1).clamp(min=1.0)
-        kl_sw = ((r_w20.exp() * (r_w20 - p_w20)).sum(dim=-1) * nc_mask).sum(dim=-1) / nc_denom
-        kl_sl = ((r_l20.exp() * (r_l20 - p_l20)).sum(dim=-1) * nc_mask).sum(dim=-1) / nc_denom
+        kl_sw = (F.kl_div(p_w20, r_w20, log_target=True, reduction="none").sum(dim=-1) * nc_mask).sum(dim=-1) / nc_denom
+        kl_sl = (F.kl_div(p_l20, r_l20, log_target=True, reduction="none").sum(dim=-1) * nc_mask).sum(dim=-1) / nc_denom
         kl_surf = 0.5 * (kl_sw.mean() + kl_sl.mean())
 
     cys_pen = torch.tensor(0.0, device=p_w20.device)

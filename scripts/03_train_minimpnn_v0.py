@@ -36,9 +36,10 @@ from minimpnn import (  # noqa: E402
     exact_conditional_core_dpo_loss,
     export_merged_ligandmpnn_checkpoint,
     inject_decoder_lora,
+    load_checkpoint_model,
     lora_l2_penalty,
+    resolve_device,
 )
-from scripts.minimpnn_interface_first_design import load_checkpoint_model  # noqa: E402
 
 AA_VOL = {
     "G": 60.1, "A": 88.6, "S": 89.0, "C": 108.5, "D": 111.1, "P": 112.7, "N": 114.1,
@@ -82,7 +83,8 @@ class BackboneFeatureCache:
         L = fdict["mask"].shape[1]
         c_mask = torch.zeros((1, L), dtype=torch.float32, device=self.device)
         c_mask[0, core_indices] = 1.0
-        nc_mask = fdict["mask"] * (1.0 - c_mask)
+        c_mask = c_mask * fdict["mask"].float()
+        nc_mask = fdict["mask"].float() * (1.0 - c_mask)
         return fdict, c_mask, nc_mask
 
 
@@ -136,11 +138,13 @@ def evaluate_val_pairs_and_sterics(
             beta=beta, hamming_power=0.0, core_kl_weight=core_kl_weight, surface_kl_weight=0.05,
             cys_token_idx=cys_idx, free_cys_penalty_weight=0.25,
         )
-        cm = c_mask.expand(4, -1)
-        pw_s = (torch.gather(lp_pw, -1, S_w.expand(4, -1).unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
-        pl_s = (torch.gather(lp_pl, -1, S_l.expand(4, -1).unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
-        rw_s = (torch.gather(lp_rw, -1, S_w.expand(4, -1).unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
-        rl_s = (torch.gather(lp_rl, -1, S_l.expand(4, -1).unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
+        cm = c_mask.expand(4, -1) * (S_w < 20).float().expand(4, -1) * (S_l < 20).float().expand(4, -1)
+        sw_c = S_w.clamp(min=0, max=19).expand(4, -1)
+        sl_c = S_l.clamp(min=0, max=19).expand(4, -1)
+        pw_s = (torch.gather(lp_pw, -1, sw_c.unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
+        pl_s = (torch.gather(lp_pl, -1, sl_c.unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
+        rw_s = (torch.gather(lp_rw, -1, sw_c.unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
+        rl_s = (torch.gather(lp_rl, -1, sl_c.unsqueeze(-1)).squeeze(-1) * cm).sum(-1).mean().item()
 
         win_ok = float(pw_s > pl_s)
         losses.append(float(out["dpo_loss"].item()))
@@ -157,27 +161,31 @@ def evaluate_val_pairs_and_sterics(
 
     vol_ratios, overstuffed = [], []
     gen_s = torch.Generator(device=device).manual_seed(777)
-    for pdb_f, c_idx, wt_seq in val_scaffs:
-        fdict_base, c_mask, _ = bb_cache.get(pdb_f, c_idx)
-        fd_s = dict(fdict_base)
-        L = fd_s["mask"].shape[1]
-        fd_s["chain_mask"] = c_mask
-        fd_s["batch_size"] = 4
-        fd_s["temperature"] = 0.1
-        fd_s["bias"] = torch.zeros((1, L, 21), dtype=torch.float32, device=device)
-        fd_s["symmetry_residues"] = [[]]
-        fd_s["symmetry_weights"] = [[]]
-        fd_s["randn"] = build_interface_first_randn(c_mask, num_orders=4, generator=gen_s)
-        out_s = policy_model.sample(fd_s)
-        seqs = ["".join(restype_int_to_str[int(x)] for x in row) for row in out_s["S"].cpu().numpy()]
-        wt_v = max(sum(AA_VOL[wt_seq[i]] for i in c_idx), 1.0)
-        for s in seqs:
-            vr = sum(AA_VOL[s[i]] for i in c_idx) / wt_v
-            vol_ratios.append(vr)
-            overstuffed.append(float(vr > 1.12))
+    with torch.random.fork_rng(devices=[device.index] if device.type == "cuda" else []):
+        torch.manual_seed(777)
+        for pdb_f, c_idx, wt_seq in val_scaffs:
+            fdict_base, c_mask, _ = bb_cache.get(pdb_f, c_idx)
+            fd_s = dict(fdict_base)
+            L = fd_s["mask"].shape[1]
+            fd_s["chain_mask"] = c_mask
+            fd_s["batch_size"] = 4
+            fd_s["temperature"] = 0.1
+            fd_s["bias"] = torch.zeros((1, L, 21), dtype=torch.float32, device=device)
+            fd_s["symmetry_residues"] = [[]]
+            fd_s["symmetry_weights"] = [[]]
+            fd_s["randn"] = build_interface_first_randn(c_mask, num_orders=4, generator=gen_s)
+            out_s = policy_model.sample(fd_s)
+            seqs = ["".join(restype_int_to_str[int(x)] for x in row) for row in out_s["S"].cpu().numpy()]
+            wt_v = max(sum(AA_VOL[wt_seq[i]] for i in c_idx), 1.0)
+            for s in seqs:
+                vr = sum(AA_VOL[s[i]] for i in c_idx) / wt_v
+                vol_ratios.append(vr)
+                overstuffed.append(float(vr > 1.12))
 
-    r_pol = float(stats.spearmanr(pol_diffs, ddgs).statistic) if len(ddgs) > 5 else 0.0
-    r_ref = float(stats.spearmanr(ref_diffs, ddgs).statistic) if len(ddgs) > 5 else 0.0
+    r_pol_raw = float(stats.spearmanr(pol_diffs, ddgs).statistic) if len(ddgs) > 5 else 0.0
+    r_ref_raw = float(stats.spearmanr(ref_diffs, ddgs).statistic) if len(ddgs) > 5 else 0.0
+    r_pol = 0.0 if np.isnan(r_pol_raw) else r_pol_raw
+    r_ref = 0.0 if np.isnan(r_ref_raw) else r_ref_raw
     return {
         "n_pairs": len(pairs),
         "dpo_loss": round(float(np.mean(losses)), 4),
@@ -205,22 +213,18 @@ def main() -> None:
     parser.add_argument("--beta", type=float, default=0.55)
     parser.add_argument("--core-kl-weight", type=float, default=0.14)
     parser.add_argument("--lora-scale", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--device", choices=["auto", "cuda", "mps", "cpu"], default="cpu")
     args = parser.parse_args()
 
     t0 = time.time()
-    if args.device == "auto":
-        if torch.cuda.is_available():
-            device = torch.device("cuda")
-        elif torch.backends.mps.is_available():
-            device = torch.device("mps")
-        else:
-            device = torch.device("cpu")
-    else:
-        device = torch.device(args.device)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    device = resolve_device(args.device)
     if device.type == "cpu":
         torch.set_num_threads(2)
-    print(f"Training device: {device}", flush=True)
+    print(f"Training device: {device} (seed={args.seed}, batch_pairs={args.batch_pairs})", flush=True)
     train_pairs = load_jsonl(args.train_jsonl)
     val_pairs = load_jsonl(args.val_jsonl)
 
@@ -256,15 +260,19 @@ def main() -> None:
     trainable_params = [p for p in policy_model.parameters() if p.requires_grad]
     peak_lr, warmup_steps, augment_eps = 3.0e-4, 24, 0.15
     optimizer = torch.optim.AdamW(trainable_params, lr=peak_lr, weight_decay=0.0)
-    rng = np.random.default_rng(20261209)
-    gen = torch.Generator(device=device).manual_seed(20261209)
+    rng = np.random.default_rng(args.seed)
+    gen = torch.Generator(device=device).manual_seed(args.seed)
 
     best_score = val_selection_score(val_init)
     best_state = copy.deepcopy(policy_model.state_dict())
     best_step = 0
     history = [{"step": 0, "val": val_init}]
     running_loss = []
-    bucket_schedule = ["cavity_bulky_over_ala"] * 7 + ["groove_ala_over_clash"] * 6 + ["dehydration_hydro_over_polar"] * 3
+    n_bp = max(3, int(args.batch_pairs))
+    n_b1 = max(1, int(round(n_bp * (7.0 / 16.0))))
+    n_b2 = max(1, int(round(n_bp * (6.0 / 16.0))))
+    n_b3 = max(1, n_bp - n_b1 - n_b2)
+    bucket_schedule = ["cavity_bulky_over_ala"] * n_b1 + ["groove_ala_over_clash"] * n_b2 + ["dehydration_hydro_over_polar"] * n_b3
 
     for step in range(1, args.steps + 1):
         lr = peak_lr * (step / float(warmup_steps)) if step <= warmup_steps else peak_lr * 0.5 * (1.0 + math.cos(math.pi * (step - warmup_steps) / float(max(args.steps - warmup_steps, 1))))

@@ -71,24 +71,29 @@ All audited result tables are archived under [`benchmarks/results/`](benchmarks/
 
 ```text
 miniMPNN/
-├── minimpnn/                                 # Core Python package
-│   ├── burial.py                             # Shrake-Rupley rSASA, virtual-Cβ fallback, HETATM/interface protection, 0.50 Å 3D flood-fill
-│   ├── dpo_loss.py                           # Interface-first decoding keys, shared-encoder decoder, 20-AA Jensen-unbiased DPO + Core KL
+├── minimpnn/                                 # Core Python package (installable via `pip install -e .`)
+│   ├── burial.py                             # Shrake-Rupley rSASA, virtual-Cβ fallback, HETATM/interface protection, 6-conn 0.50 Å flood-fill
+│   ├── design.py                             # Public Python API & `minimpnn-design` CLI (Interface-First -> Core-Second)
+│   ├── dpo_loss.py                           # Interface-first decoding keys, standalone shared-encoder decoder, 20-AA Jensen-unbiased DPO + Core KL
 │   └── lora.py                               # Decoder-only LoRA wrapper, L2 penalty, exact algebraic merge into drop-in LigandMPNN .pt
 ├── scripts/
 │   ├── 01_build_splits_v2.py                 # Zero-leakage <30% seq-ID & TM_sym<0.55 split builder (FireProtDB-isolated)
 │   ├── 02_build_pairs_v2.py                  # Unbiased Val/Test (hard_mine=False) & balanced 40:40:20 Train DPO pair builder
-│   ├── 03_train_minimpnn_v0.py               # Self-calibrated Decoder-LoRA DPO trainer (--device {cpu,mps,cuda,auto})
+│   ├── 03_train_minimpnn_v0.py               # Self-calibrated Decoder-LoRA DPO trainer (--device {cpu,mps,cuda,auto}, --seed)
 │   ├── 04_benchmark_minimpnn_v0.py           # Gate 1A & Gate 1B held-out evaluation script
-│   ├── minimpnn_interface_first_design.py    # Production 2-pass design & core_retrofit CLI (locked-mask/locked-Pass-1/locked-randn)
-│   ├── bb_breathe_relax.py                   # Rigid-cylinder PyRosetta BB-Breathe pre-opening utility
-│   ├── run_hive_wave1_pilot.py               # Turnkey GPU orchestrator for paired Wave 1 arms (Arms 1, 2, 2b, 8, 9, 10)
-│   ├── prepare_wave1_targets.py              # Wave 1 RCSB target cleaner, hotspot verifier & Kabsch HETATM reattacher
-│   ├── score_wave1_results.py                # Paired Wave 1 core/Boltz-2/FoldX aggregator & Wilcoxon stats
+│   ├── 04b_benchmark_fireprotdb_gate2.py     # Reproducible Gate 2 FireProtDB 2.0 direct thermal dTm evaluation script
+│   ├── minimpnn_interface_first_design.py    # Backwards-compatible CLI shim for `minimpnn-design`
+│   ├── bb_breathe_relax.py                   # Rigid-cylinder PyRosetta BB-Breathe pre-opening utility (requires PyRosetta)
+│   ├── run_hive_wave1_pilot.py               # Turnkey GPU orchestrator for 2x2 factorial & 10k-unique deduplicated Wave 1 runs
+│   ├── prepare_wave1_targets.py              # Wave 1 RCSB target cleaner, hotspot verifier & idempotent Kabsch HETATM reattacher
+│   ├── parse_boltz2_outputs.py               # Boltz-2 confidence JSON & Kabsch binder scRMSD parser
+│   ├── score_wave1_results.py                # Paired Wave 1 core/Boltz-2/FoldX aggregator & backbone-level Wilcoxon stats
+│   ├── download_weights.sh                   # Fetches MiniMPNN v0.2 + base LigandMPNN weights & verifies SHA256SUMS
 │   └── 00{a,b,c}_*.py, explore_thresholds_eda.py  # Dataset provenance & baseline MPNN core-bias audit scripts
-├── hive/                                     # Turnkey SLURM array scripts (RFdiffusion -> MiniMPNN -> Boltz-2) & runbook
+├── hive/                                     # Turnkey SLURM array scripts (RFdiffusion -> MiniMPNN -> Boltz-2/Parse/Score) & runbook
 ├── tests/
-│   └── test_dpo_and_burial.py                # 8 unit & regression tests (burial, HETATM, B-factor=0, poly-Gly flood-fill, DPO, LoRA)
+│   ├── fixtures/mini_3h_polygly.pdb          # Ready-to-run 72-aa raw poly-Gly 3-helix bundle smoke-test fixture
+│   └── test_dpo_and_burial.py                # 10 unit & regression tests (exact mt-Leu geometry, hollow cavity, causality, LoRA merge)
 ├── data/metadata/                            # Tracked splits_v0_2.json, training_history_v0_2.json, B-factor audit CSV
 ├── benchmarks/
 │   ├── wave1_targets.json                    # Verified Wave 1 commercial target panel (PD-L1, HSA-DIII, SARS-CoV-2 RBD, IL7Ra + 3H/4H)
@@ -98,12 +103,15 @@ miniMPNN/
 │   ├── TRAINING_AND_AUDIT_GUIDE.md           # Data manifest, reproduction commands & v0.4 cleanup backlog
 │   ├── REPO_AUDIT_REPORT.md                  # End-to-end code, weight, split & local-GPU training audit report
 │   └── DATASETS.md                           # Public stability & miniprotein dataset reference
-└── weights/                                  # Local `.pt` checkpoints (git-ignored) + tracked `SHA256SUMS.txt`
+├── weights/                                  # Local `.pt` checkpoints (git-ignored) + tracked `SHA256SUMS.txt`
+└── LICENSE                                   # MIT License
 ```
 
 ---
 
 ## 5. Installation & Setup
+
+> **Recommended Python:** `3.10–3.11` (upstream `LigandMPNN` depends on `ProDy`). Note that `minimpnn-design` expects `.pdb` inputs (convert `.cif` to `.pdb` first).
 
 ```bash
 # 1. Clone MiniMPNN and upstream LigandMPNN
@@ -111,69 +119,73 @@ git clone https://github.com/adrishg/miniMPNN.git
 cd miniMPNN
 git clone https://github.com/dauparas/LigandMPNN.git
 
-# 2. Install Python dependencies (Python >= 3.10, PyTorch >= 2.1)
-pip install -r requirements.txt
-pip install -e .
+# 2. Install upstream LigandMPNN dependencies (ProDy, etc.) + MiniMPNN package & `minimpnn-design` CLI
+pip install -r LigandMPNN/requirements.txt
+pip install -e ".[dev]"
 
 # 3. Point to LigandMPNN source (or keep it inside ./LigandMPNN)
-export LIGANDMPNN_DIR=/path/to/LigandMPNN
+export LIGANDMPNN_DIR="$PWD/LigandMPNN"
+
+# 4. Download MiniMPNN v0.2 + base LigandMPNN weights and verify SHA256 checksums
+bash scripts/download_weights.sh
 ```
 
-Place base `LigandMPNN` weights (`ligandmpnn_v_32_010_25.pt`) under `data/raw/base_weights/` and the merged `MiniMPNN v0.2` checkpoint (`minimpnn_v0_2.pt`, `10.54 MB`) under `weights/`.
+> **Note on `v0.2` vs `v0.3`:** `weights/minimpnn_v0_2.pt` is the **locked production checkpoint** (`89.98%` Gate 1A, `92.41%` zero-shot `HHH_*`, `r = 0.671` FireProtDB). `weights/minimpnn_v0_3.pt` is an unpromoted experimental ablation retained only for Hive 3D comparison (`weights/SHA256SUMS_ablation.txt`).
 
 ---
 
 ## 6. Quick Start
 
-### 1. Run Unit & Regression Tests
+### 1. Run Unit & Regression Tests (10/10)
 ```bash
 pytest tests/ -v
 # or directly without pytest:
 python3 tests/test_dpo_and_burial.py
 ```
 
-### 2. Design a 2-Chain Binder or `HETATM` Ligand Complex (`interface_first`)
-Supports raw `poly-Gly` `RFdiffusion` backbones and automatically freezes `< 8.0 Å` target + non-water `HETATM` contacts:
+### 2. Instant Smoke Test on the Included Raw `poly-Gly` 3-Helix Fixture
 ```bash
-python3 scripts/minimpnn_interface_first_design.py \
-  --pdb complex.pdb \
+minimpnn-design \
+  --pdb tests/fixtures/mini_3h_polygly.pdb \
   --binder-chain A \
   --mode interface_first \
-  --repack-shell core_plus_inner_boundary \
+  --use-outer-floodfill \
   --checkpoint-base data/raw/base_weights/ligandmpnn_v_32_010_25.pt \
   --checkpoint-minimpnn weights/minimpnn_v0_2.pt \
-  --interface-cutoff 8.0 \
-  --num-designs 8 \
+  --num-designs 4 \
   --temperature 0.1 \
   --device auto \
-  --out-json designs_minimpnn_v0_2.json
+  --out-json outputs/smoke_3h.json \
+  --out-fasta outputs/smoke_3h.fasta \
+  --quiet
 ```
 
 ### 3. Retrofit Only the Internal Core of an Existing Binder (`core_retrofit`)
-Freezes `100%` of the existing target, interface (`< 8.0 Å`), and surface sequence while optimizing only the buried core:
+Freezes `100%` of the existing target, interface (`< 8.0 Å`), and surface sequence while optimizing only the buried core (`--checkpoint-base` is not required in `core_retrofit` mode):
 ```bash
-python3 scripts/minimpnn_interface_first_design.py \
+minimpnn-design \
   --pdb existing_binder_complex.pdb \
   --binder-chain A \
   --mode core_retrofit \
-  --checkpoint-base data/raw/base_weights/ligandmpnn_v_32_010_25.pt \
   --checkpoint-minimpnn weights/minimpnn_v0_2.pt \
-  --out-json retrofitted_core.json
+  --out-json retrofitted_core.json \
+  --out-fasta retrofitted_core.fasta
 ```
 
-### 4. Run Paired Wave 1 Pilot Arms (`RFdiffusion` Backbones + Optional `BB-Breathe`)
+### 4. Run Paired `2 × 2` Factorial Wave 1 Pilot or 10k-Unique Library (`RFdiffusion` + `BB-Breathe`)
 ```bash
 python3 scripts/run_hive_wave1_pilot.py \
   --backbone-dir /path/to/polygly_rfdiffusion_pdbs \
-  --binder-chain A \
+  --binder-chain auto \
   --checkpoint-base data/raw/base_weights/ligandmpnn_v_32_010_25.pt \
   --checkpoint-minimpnn weights/minimpnn_v0_2.pt \
-  --checkpoint-v03 weights/minimpnn_v0_3.pt \
   --use-outer-floodfill \
   --run-bb-breathe \
+  --dedup-sequences \
   --device auto \
   --out-dir outputs/wave1_pilot
 ```
+See [hive/README.md](hive/README.md) for the full 3-stage SLURM array pipeline (`RFdiffusion → MiniMPNN / BB-Breathe → Boltz-2 / scRMSD / Wilcoxon`) and the `10,000`-unique-sequence `2 × 2` factorial recipe.
 
 ### 5. Reproduce Training & Held-Out Evaluation
 Supports `--device cpu` (exact `v0.2` reference), `--device mps` (Apple Silicon GPU), and `--device cuda`:
@@ -187,4 +199,12 @@ python3 scripts/03_train_minimpnn_v0.py \
   --device auto
 ```
 
-See [docs/TRAINING_AND_AUDIT_GUIDE.md](docs/TRAINING_AND_AUDIT_GUIDE.md) for the complete 4-step reproduction pipeline (`01_build_splits_v2.py` → `04_benchmark_minimpnn_v0.py`).
+See [docs/TRAINING_AND_AUDIT_GUIDE.md](docs/TRAINING_AND_AUDIT_GUIDE.md) for the complete reproduction pipeline (`01_build_splits_v2.py` → `04_benchmark_minimpnn_v0.py` + `04b_benchmark_fireprotdb_gate2.py`).
+
+---
+
+## 7. License & Third-Party Notices
+
+- **MiniMPNN code & weights:** Released under the [MIT License](LICENSE).
+- **Upstream `LigandMPNN`:** MIT License (`https://github.com/dauparas/LigandMPNN`).
+- **Optional `BB-Breathe` (`scripts/bb_breathe_relax.py`):** Requires **PyRosetta**, which is distributed separately under its own academic/commercial license (`https://www.pyrosetta.org/`). Core `MiniMPNN` inference and training do **not** require PyRosetta.

@@ -16,6 +16,10 @@ class LoRALinear(nn.Module):
 
     def __init__(self, base_linear: nn.Linear, rank: int = 8, alpha: float = 16.0, dropout: float = 0.05) -> None:
         super().__init__()
+        if not isinstance(base_linear, nn.Linear):
+            raise TypeError(f"LoRALinear requires an nn.Linear base layer, got {type(base_linear).__name__}")
+        if rank <= 0:
+            raise ValueError(f"LoRA rank must be > 0, got {rank}")
         self.in_features = base_linear.in_features
         self.out_features = base_linear.out_features
         self.rank = rank
@@ -66,21 +70,30 @@ def inject_decoder_lora(
     include_w_out: bool = True,
 ) -> nn.Module:
     """Freeze all base MPNN weights and inject LoRA adapters into `decoder_layers` (+ `W_out`)."""
+    if rank <= 0:
+        raise ValueError(f"LoRA rank must be > 0, got {rank}")
     for param in model.parameters():
         param.requires_grad_(False)
 
     for dec_layer in model.decoder_layers:
         for attr in ("W1", "W2", "W3"):
-            setattr(dec_layer, attr, LoRALinear(getattr(dec_layer, attr), rank=rank, alpha=alpha, dropout=dropout))
+            mod = getattr(dec_layer, attr)
+            if isinstance(mod, LoRALinear):
+                raise RuntimeError(f"LoRA already injected into decoder layer attribute `{attr}`")
+            if isinstance(mod, nn.Linear):
+                setattr(dec_layer, attr, LoRALinear(mod, rank=rank, alpha=alpha, dropout=dropout))
         for dense_attr in ("W_in", "W_out"):
-            setattr(
-                dec_layer.dense,
-                dense_attr,
-                LoRALinear(getattr(dec_layer.dense, dense_attr), rank=rank, alpha=alpha, dropout=dropout),
-            )
+            mod = getattr(dec_layer.dense, dense_attr)
+            if isinstance(mod, LoRALinear):
+                raise RuntimeError(f"LoRA already injected into decoder dense attribute `{dense_attr}`")
+            if isinstance(mod, nn.Linear):
+                setattr(dec_layer.dense, dense_attr, LoRALinear(mod, rank=rank, alpha=alpha, dropout=dropout))
 
-    if include_w_out and isinstance(model.W_out, nn.Linear):
-        model.W_out = LoRALinear(model.W_out, rank=rank, alpha=alpha, dropout=dropout)
+    if include_w_out:
+        if isinstance(model.W_out, LoRALinear):
+            raise RuntimeError("LoRA already injected into `W_out`")
+        if isinstance(model.W_out, nn.Linear):
+            model.W_out = LoRALinear(model.W_out, rank=rank, alpha=alpha, dropout=dropout)
 
     return model
 
@@ -123,7 +136,15 @@ def export_merged_ligandmpnn_checkpoint(
     lora_scale: float = 1.0,
     metadata: dict[str, object] | None = None,
 ) -> None:
-    ckpt = torch.load(str(base_checkpoint_path), map_location="cpu")
+    if base_checkpoint_path.resolve() == output_checkpoint_path.resolve():
+        raise ValueError("output_checkpoint_path must not overwrite base_checkpoint_path")
+    try:
+        ckpt = torch.load(str(base_checkpoint_path), map_location="cpu", weights_only=True)
+    except TypeError:
+        ckpt = torch.load(str(base_checkpoint_path), map_location="cpu")
+    except Exception:
+        ckpt = torch.load(str(base_checkpoint_path), map_location="cpu", weights_only=False)
+
     ckpt["model_state_dict"] = {
         k: v.cpu() for k, v in merge_lora_state_dict(lora_model, lora_scale=lora_scale).items()
     }
